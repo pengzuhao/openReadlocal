@@ -605,6 +605,9 @@ private enum HTMLMiniParser {
     ]
 
     private static let rawTextTags: Set<String> = ["script", "style"]
+    private static let maxContainerDepth = 128
+    private static let maxHardDepth = 160
+    private static let flattenableWrapperTags: Set<String> = ["div", "span", "section", "font"]
 
     static func parse(_ html: String) -> HTMLNode {
         var stack: [HTMLNode] = [HTMLNode(kind: .document, children: [])]
@@ -664,6 +667,10 @@ private enum HTMLMiniParser {
                             index = html.endIndex
                         }
                         stack[stack.count - 1].children.append(element)
+                    } else if stack.count >= maxHardDepth
+                        || (stack.count >= maxContainerDepth && flattenableWrapperTags.contains(tag)) {
+                        // Flatten excessively deep malformed HTML without dropping inner content
+                        // or risking recursive stack overflow.
                     } else {
                         stack.append(element)
                     }

@@ -123,6 +123,7 @@ struct HighlightSheetView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Highlights & Notes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

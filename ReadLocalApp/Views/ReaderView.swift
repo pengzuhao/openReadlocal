@@ -41,8 +41,8 @@ struct ReaderView: View {
                         quickHighlightQuote = nil
                         showHighlightsSheet = true
                     } label: {
-                        Image(systemName: article.highlights.isEmpty ? "highlighter" : "highlighter")
-                            .symbolVariant(article.highlights.isEmpty ? .none : .fill)
+                        Image(systemName: "highlighter")
+                            .foregroundStyle(article.highlights.isEmpty ? Color.primary : Color.orange)
                     }
                     .accessibilityLabel("Highlights and Notes")
 
@@ -100,6 +100,7 @@ struct ReaderView: View {
             .frame(maxWidth: 740, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
+        .scrollDismissesKeyboard(.interactively)
         .background(prefs.theme.backgroundColor.ignoresSafeArea())
     }
 
@@ -151,7 +152,9 @@ struct ReaderView: View {
                 }
                 .buttonStyle(.bordered)
 
-                if let url = article.effectiveURL {
+                if let url = article.effectiveURL,
+                   let scheme = url.scheme?.lowercased(),
+                   scheme == "http" || scheme == "https" {
                     Link(destination: url) {
                         Label("Source", systemImage: "safari")
                             .font(.caption.weight(.medium))
@@ -311,11 +314,10 @@ struct ReaderView: View {
                     .textFieldStyle(.roundedBorder)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .onSubmit { submitNewTag(for: article.id) }
                 Button("Add") {
-                    let tag = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !tag.isEmpty else { return }
-                    newTagText = ""
-                    Task { await viewModel.addTag(tag, to: article.id) }
+                    submitNewTag(for: article.id)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -340,6 +342,13 @@ struct ReaderView: View {
                 .buttonStyle(.plain)
             }
         }
+    }
+
+    private func submitNewTag(for articleID: UUID) {
+        let tag = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tag.isEmpty else { return }
+        newTagText = ""
+        Task { await viewModel.addTag(tag, to: articleID) }
     }
 
     private func inlineMarkdownText(_ raw: String) -> Text {

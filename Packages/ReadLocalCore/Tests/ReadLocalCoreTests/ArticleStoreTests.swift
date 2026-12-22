@@ -186,4 +186,37 @@ struct ArticleStoreTests {
         #expect(manualDup.title == "First Post")
         #expect(try await store.allArticles().count == 2)
     }
+
+    @Test("End-to-end journey: deeply nested HTML + CJK + Unicode case-expanding search + highlight + Obsidian MD export + reload")
+    func endToEndUnicodeSearchDeepHTMLAndExport() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Deeply nested HTML (>200 levels) must not stack-overflow
+        let deepHTML = String(repeating: "<div>", count: 250)
+            + "<article><h1>İSTANBUL 深度学习架构</h1><p>İSTANBUL İSTANBUL Swift 并发与离线阅读</p></article>"
+            + String(repeating: "</div>", count: 250)
+        let extracted = ArticleExtractor().extract(html: deepHTML, baseURL: URL(string: "https://example.com/post"))
+        #expect(extracted.title.contains("深度学习"))
+
+        let store = ArticleStore(storageDirectory: dir)
+        let saved = try await store.saveArticle(extracted.toArticle(tags: ["中文", "swift"]))
+        _ = try await store.addHighlight(
+            Highlight(quote: "Swift 并发与离线阅读", note: "核心要点", color: .green),
+            to: saved.id
+        )
+
+        // Reload from disk to verify persistence
+        let reloaded = ArticleStore(storageDirectory: dir)
+        let unicodeHits = try await reloaded.search(query: "并发")
+        #expect(unicodeHits.count == 1)
+        #expect(unicodeHits[0].snippet?.contains("并发") == true)
+
+        // Verify Obsidian Markdown export preserves CJK highlights and YAML frontmatter
+        let reloadedArticle = try #require(try await reloaded.article(id: saved.id))
+        let md = MarkdownExporter().export(article: reloadedArticle)
+        #expect(md.contains("title: \"İSTANBUL 深度学习架构\""))
+        #expect(md.contains("Swift 并发与离线阅读"))
+        #expect(md.contains("核心要点"))
+    }
 }

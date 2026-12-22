@@ -10,6 +10,11 @@ struct ArticleListView: View {
     @State private var favoritesOnly = false
     @State private var selectedTag: String?
     @State private var showAddSheet = false
+    @State private var pendingDeleteArticle: Article?
+
+    private var hasActiveFilters: Bool {
+        favoritesOnly || selectedTag != nil
+    }
 
     private var filteredArticles: [Article] {
         viewModel.articles(status: status, favoritesOnly: favoritesOnly, selectedTag: selectedTag)
@@ -46,11 +51,19 @@ struct ArticleListView: View {
                             Text("\(viewModel.pendingShareCount) link(s) waiting in Share Queue")
                                 .font(.subheadline)
                             Spacer()
-                            Button("Import") {
+                            Button {
                                 Task { await viewModel.drainShareQueue() }
+                            } label: {
+                                if viewModel.isDrainingShareQueue {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Text("Import")
+                                }
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .disabled(viewModel.isDrainingShareQueue)
                         }
                     }
                 }
@@ -60,15 +73,25 @@ struct ArticleListView: View {
                 if filteredArticles.isEmpty {
                     ContentUnavailableView {
                         Label(
-                            favoritesOnly ? "No Favorite Articles" : (status == .inbox ? "Inbox Zero" : "Archive Empty"),
-                            systemImage: status == .inbox ? "tray" : "archivebox"
+                            hasActiveFilters
+                                ? "No Matching Articles"
+                                : (status == .inbox ? "Inbox Zero" : "Archive Empty"),
+                            systemImage: hasActiveFilters ? "line.3.horizontal.decrease.circle" : (status == .inbox ? "tray" : "archivebox")
                         )
                     } description: {
-                        Text(status == .inbox
-                             ? "Save a web URL, paste HTML/Markdown, or subscribe to an RSS feed."
-                             : "Archived articles stay available offline with all highlights intact.")
+                        Text(hasActiveFilters
+                             ? "No articles match the active favorite or tag filter."
+                             : (status == .inbox
+                                ? "Save a web URL, paste HTML/Markdown, or subscribe to an RSS feed."
+                                : "Archived articles stay available offline with all highlights intact."))
                     } actions: {
-                        if status == .inbox {
+                        if hasActiveFilters {
+                            Button("Clear Filters") {
+                                favoritesOnly = false
+                                selectedTag = nil
+                            }
+                            .buttonStyle(.borderedProminent)
+                        } else if status == .inbox {
                             Button("Add Article") {
                                 showAddSheet = true
                             }
@@ -94,7 +117,7 @@ struct ArticleListView: View {
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                Task { await viewModel.deleteArticle(id: article.id) }
+                                pendingDeleteArticle = article
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
@@ -111,6 +134,30 @@ struct ArticleListView: View {
                         }
                     }
                 }
+            }
+            .refreshable {
+                await viewModel.checkShareQueue()
+                try? await viewModel.refreshFromStore()
+            }
+            .confirmationDialog(
+                "Delete Article?",
+                isPresented: Binding(
+                    get: { pendingDeleteArticle != nil },
+                    set: { if !$0 { pendingDeleteArticle = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete Permanently", role: .destructive) {
+                    if let article = pendingDeleteArticle {
+                        pendingDeleteArticle = nil
+                        Task { await viewModel.deleteArticle(id: article.id) }
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingDeleteArticle = nil
+                }
+            } message: {
+                Text("This permanently deletes \"\(pendingDeleteArticle?.title ?? "this article")\" and all of its highlights.")
             }
             .navigationTitle(navigationTitle)
             .navigationDestination(for: UUID.self) { articleID in

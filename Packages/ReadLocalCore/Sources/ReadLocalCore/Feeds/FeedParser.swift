@@ -36,6 +36,8 @@ public struct FeedParser: Sendable {
         let parser = XMLParser(data: data)
         parser.shouldProcessNamespaces = false
         parser.shouldReportNamespacePrefixes = false
+        parser.shouldResolveExternalEntities = false
+        parser.externalEntityResolvingPolicy = .never
         parser.delegate = delegate
 
         let succeeded = parser.parse()
@@ -363,7 +365,12 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
     }
 
     private func resolveURL(_ raw: String) -> URL? {
-        URL(string: raw, relativeTo: feedSiteURL ?? feedURL)?.absoluteURL ?? URL(string: raw)
+        guard let url = URL(string: raw, relativeTo: feedSiteURL ?? feedURL)?.absoluteURL ?? URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        return url
     }
 
     private func cleanRSSAuthor(_ raw: String) -> String {

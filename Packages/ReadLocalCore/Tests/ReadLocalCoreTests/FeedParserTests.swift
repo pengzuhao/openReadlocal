@@ -141,4 +141,34 @@ struct FeedParserTests {
             _ = try FeedParser().parse(xmlString: "<html><body>Not a feed</body></html>")
         }
     }
+
+    @Test("Blocks XXE external entity expansion and strips unsafe javascript/file links")
+    func blocksXXEAndUnsafeURLSchemes() throws {
+        let xxeFeed = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <!DOCTYPE rss [
+          <!ENTITY secret SYSTEM "file:///etc/passwd">
+        ]>
+        <rss version="2.0">
+          <channel>
+            <title>Security Feed</title>
+            <link>javascript:alert(1)</link>
+            <item>
+              <guid>sec-1</guid>
+              <title>Safe &amp; Sound &secret;</title>
+              <link>javascript:alert(2)</link>
+              <description>Body &secret;</description>
+            </item>
+          </channel>
+        </rss>
+        """
+
+        // Parser either rejects DTD entity or leaves external entity unresolved (never leaks /etc/passwd)
+        if let parsed = try? FeedParser().parse(xmlString: xxeFeed) {
+            #expect(parsed.siteURL == nil)
+            #expect(parsed.entries.first?.link == nil)
+            #expect(parsed.entries.first?.title.contains("root:") != true)
+            #expect(parsed.entries.first?.summary?.contains("root:") != true)
+        }
+    }
 }

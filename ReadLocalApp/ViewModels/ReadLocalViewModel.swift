@@ -18,6 +18,7 @@ final class ReadLocalViewModel {
 
     var isLoading = false
     var isSyncingFeeds = false
+    var isDrainingShareQueue = false
     var statusBanner: String?
     var errorMessage: String?
 
@@ -104,7 +105,19 @@ final class ReadLocalViewModel {
             return false
         }
 
-        let baseURL = sourceURLString.flatMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let baseURL: URL?
+        if let rawURL = sourceURLString?.trimmingCharacters(in: .whitespacesAndNewlines), !rawURL.isEmpty {
+            if let parsed = URL(string: rawURL),
+               let scheme = parsed.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                baseURL = parsed
+            } else {
+                errorMessage = "Source URL must start with http:// or https://."
+                return false
+            }
+        } else {
+            baseURL = nil
+        }
         let extracted = ArticleExtractor().extract(html: trimmed, baseURL: baseURL)
         var article = extracted.toArticle(sourceURL: baseURL, tags: tags)
         if let override = titleOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
@@ -134,6 +147,10 @@ final class ReadLocalViewModel {
     }
 
     func drainShareQueue() async {
+        guard !isDrainingShareQueue else { return }
+        isDrainingShareQueue = true
+        defer { isDrainingShareQueue = false }
+
         do {
             let items = try await shareQueue.pendingItems()
             guard !items.isEmpty else { return }

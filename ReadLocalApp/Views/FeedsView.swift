@@ -5,6 +5,7 @@ struct FeedsView: View {
     @Environment(ReadLocalViewModel.self) private var viewModel
 
     @State private var showAddFeedSheet = false
+    @State private var pendingDeleteSubscription: FeedSubscription?
 
     var body: some View {
         NavigationStack {
@@ -53,15 +54,38 @@ struct FeedsView: View {
                             }
                         }
                         .padding(.vertical, 4)
-                        .swipeActions {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                Task { await viewModel.deleteSubscription(id: sub.id) }
+                                pendingDeleteSubscription = sub
                             } label: {
                                 Label("Unsubscribe", systemImage: "trash")
                             }
                         }
                     }
                 }
+            }
+            .refreshable {
+                await viewModel.refreshAllFeeds()
+            }
+            .confirmationDialog(
+                "Unsubscribe from Feed?",
+                isPresented: Binding(
+                    get: { pendingDeleteSubscription != nil },
+                    set: { if !$0 { pendingDeleteSubscription = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Unsubscribe", role: .destructive) {
+                    if let sub = pendingDeleteSubscription {
+                        pendingDeleteSubscription = nil
+                        Task { await viewModel.deleteSubscription(id: sub.id) }
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingDeleteSubscription = nil
+                }
+            } message: {
+                Text("Previously downloaded articles from \"\(pendingDeleteSubscription?.title ?? "this feed")\" will remain in your library.")
             }
             .navigationTitle("RSS Feeds")
             .toolbar {
@@ -110,6 +134,7 @@ private struct AddFeedSheetView: View {
     @State private var rawXMLText = ""
     @State private var tagsText = ""
     @State private var isSubmitting = false
+    @State private var inlineError: String?
 
     private var parsedTags: [String] {
         tagsText.split(separator: ",").map { String($0) }
@@ -146,16 +171,33 @@ private struct AddFeedSheetView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
+
+                if let inlineError {
+                    Section {
+                        Label(inlineError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Add RSS Feed")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
+                        .disabled(isSubmitting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(isSubmitting ? "Saving..." : "Add") {
+                    Button {
                         submit()
+                    } label: {
+                        if isSubmitting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Add")
+                        }
                     }
                     .disabled(isSubmitting || (mode == .url ? feedURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : rawXMLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
@@ -164,6 +206,7 @@ private struct AddFeedSheetView: View {
     }
 
     private func submit() {
+        inlineError = nil
         isSubmitting = true
         Task {
             defer { isSubmitting = false }
@@ -179,6 +222,9 @@ private struct AddFeedSheetView: View {
             }
             if ok {
                 dismiss()
+            } else {
+                inlineError = viewModel.errorMessage ?? "Could not add feed."
+                viewModel.errorMessage = nil
             }
         }
     }

@@ -511,19 +511,16 @@ public actor ArticleStore {
     }
 
     private static func makeSnippet(in text: String, term: String, radius: Int = 70) -> String {
-        let lower = text.lowercased()
-        guard let range = lower.range(of: term) else {
+        guard let range = text.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) else {
             return String(text.prefix(140))
         }
-        let startOffset = max(0, lower.distance(from: lower.startIndex, to: range.lowerBound) - radius)
-        let endOffset = min(text.count, lower.distance(from: lower.startIndex, to: range.upperBound) + radius)
-        let startIndex = text.index(text.startIndex, offsetBy: startOffset)
-        let endIndex = text.index(text.startIndex, offsetBy: endOffset)
+        let startIndex = text.index(range.lowerBound, offsetBy: -radius, limitedBy: text.startIndex) ?? text.startIndex
+        let endIndex = text.index(range.upperBound, offsetBy: radius, limitedBy: text.endIndex) ?? text.endIndex
         var slice = String(text[startIndex..<endIndex])
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if startOffset > 0 { slice = "…" + slice }
-        if endOffset < text.count { slice += "…" }
+        if startIndex > text.startIndex { slice = "…" + slice }
+        if endIndex < text.endIndex { slice += "…" }
         return slice
     }
 }

@@ -16,6 +16,7 @@ struct AddArticleSheetView: View {
     @State private var titleOverride = ""
     @State private var tagsText = ""
     @State private var isSaving = false
+    @State private var inlineError: String?
 
     private var parsedTags: [String] {
         tagsText.split(separator: ",").map { String($0) }
@@ -56,16 +57,33 @@ struct AddArticleSheetView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
+
+                if let inlineError {
+                    Section {
+                        Label(inlineError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Add Article")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
+                        .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(isSaving ? "Saving..." : "Save") {
+                    Button {
                         save()
+                    } label: {
+                        if isSaving {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Save")
+                        }
                     }
                     .disabled(isSaving || (mode == .webURL
                         ? urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -76,6 +94,7 @@ struct AddArticleSheetView: View {
     }
 
     private func save() {
+        inlineError = nil
         isSaving = true
         Task {
             defer { isSaving = false }
@@ -92,6 +111,9 @@ struct AddArticleSheetView: View {
             }
             if ok {
                 dismiss()
+            } else {
+                inlineError = viewModel.errorMessage ?? "Could not save article."
+                viewModel.errorMessage = nil
             }
         }
     }

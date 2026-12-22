@@ -24,6 +24,7 @@ build-sim:
 		-destination 'generic/platform=iOS Simulator' \
 		-derivedDataPath $(DERIVED_DATA) \
 		CODE_SIGNING_ALLOWED=NO \
+		SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
 		build
 
 clean:
