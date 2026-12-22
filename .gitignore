@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+Packages/ReadLocalCore/.build/
+Packages/ReadLocalCore/.swiftpm/
+ReadLocal.xcodeproj/xcuserdata/
+ReadLocal.xcodeproj/project.xcworkspace/xcuserdata/
+ReadLocal.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+*.xcuserstate
+DerivedData/
