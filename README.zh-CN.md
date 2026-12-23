@@ -28,7 +28,7 @@
 ## 目录结构
 
 ```text
-ios/readlocal/
+openIos/openReadlocal/
 ├── Packages/
 │   └── ReadLocalCore/           # Swift 6.0 核心库（支持 iOS 17+ / macOS 14+）
 │       ├── Sources/ReadLocalCore/

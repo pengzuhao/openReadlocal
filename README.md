@@ -29,7 +29,7 @@
 ## Project Structure
 
 ```text
-ios/readlocal/
+openIos/openReadlocal/
 ├── Packages/
 │   └── ReadLocalCore/           # Swift 6.0 package (iOS 17+ / macOS 14+)
 │       ├── Sources/ReadLocalCore/
