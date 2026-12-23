@@ -18,6 +18,7 @@ public enum ReaderBlock: Sendable, Equatable, Hashable, Identifiable {
     case unorderedList(id: Int, items: [String])
     case orderedList(id: Int, items: [String])
     case table(id: Int, table: MarkdownTable)
+    case image(id: Int, url: String, alt: String)
     case divider(id: Int)
 
     public var id: Int {
@@ -29,6 +30,7 @@ public enum ReaderBlock: Sendable, Equatable, Hashable, Identifiable {
              .unorderedList(let id, _),
              .orderedList(let id, _),
              .table(let id, _),
+             .image(let id, _, _),
              .divider(let id):
             return id
         }
@@ -49,6 +51,8 @@ public enum ReaderBlock: Sendable, Equatable, Hashable, Identifiable {
             let headerLine = table.headers.joined(separator: " | ")
             let rowLines = table.rows.map { $0.joined(separator: " | ") }
             return ([headerLine] + rowLines).joined(separator: "\n")
+        case .image(_, _, let alt):
+            return alt
         case .divider:
             return ""
         }

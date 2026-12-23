@@ -1,11 +1,24 @@
 import ReadLocalCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct FeedsView: View {
     @Environment(ReadLocalViewModel.self) private var viewModel
 
     @State private var showAddFeedSheet = false
+    @State private var showOPMLFileImporter = false
+    @State private var showPasteOPMLSheet = false
+    @State private var exportedOPMLURL: URL?
+    @State private var showExportShareSheet = false
     @State private var pendingDeleteSubscription: FeedSubscription?
+
+    private var opmlContentTypes: [UTType] {
+        var types: [UTType] = [.xml, .plainText]
+        if let opmlType = UTType(filenameExtension: "opml") {
+            types.insert(opmlType, at: 0)
+        }
+        return types
+    }
 
     var body: some View {
         NavigationStack {
@@ -14,12 +27,19 @@ struct FeedsView: View {
                     ContentUnavailableView {
                         Label("No RSS / Atom Feeds", systemImage: "dot.radiowaves.up.forward")
                     } description: {
-                        Text("Subscribe to RSS 2.0 or Atom 1.0 feeds to download clean offline articles with automatic deduplication.")
+                        Text("Subscribe to RSS 2.0 or Atom 1.0 feeds, or import an OPML 2.0 subscription list for clean offline reading.")
                     } actions: {
-                        Button("Add Feed") {
-                            showAddFeedSheet = true
+                        HStack(spacing: 12) {
+                            Button("Add Feed") {
+                                showAddFeedSheet = true
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            Button("Import OPML") {
+                                showOPMLFileImporter = true
+                            }
+                            .buttonStyle(.bordered)
                         }
-                        .buttonStyle(.borderedProminent)
                     }
                     .listRowBackground(Color.clear)
                 } else {
@@ -104,6 +124,32 @@ struct FeedsView: View {
                         .accessibilityLabel("Refresh All Feeds")
                     }
 
+                    Menu {
+                        Button {
+                            showOPMLFileImporter = true
+                        } label: {
+                            Label("Import OPML File…", systemImage: "square.and.arrow.down")
+                        }
+
+                        Button {
+                            showPasteOPMLSheet = true
+                        } label: {
+                            Label("Paste OPML XML…", systemImage: "doc.on.clipboard")
+                        }
+
+                        Divider()
+
+                        Button {
+                            exportOPML()
+                        } label: {
+                            Label("Export OPML 2.0…", systemImage: "square.and.arrow.up")
+                        }
+                        .disabled(viewModel.subscriptions.isEmpty)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("OPML Import and Export")
+
                     Button {
                         showAddFeedSheet = true
                     } label: {
@@ -112,8 +158,110 @@ struct FeedsView: View {
                     .accessibilityLabel("Add RSS Feed")
                 }
             }
+            .fileImporter(
+                isPresented: $showOPMLFileImporter,
+                allowedContentTypes: opmlContentTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    if let fileURL = urls.first {
+                        Task {
+                            _ = await viewModel.importOPML(from: fileURL)
+                        }
+                    }
+                case .failure(let error):
+                    viewModel.errorMessage = "Could not open OPML file: \(error.localizedDescription)"
+                }
+            }
             .sheet(isPresented: $showAddFeedSheet) {
                 AddFeedSheetView()
+            }
+            .sheet(isPresented: $showPasteOPMLSheet) {
+                PasteOPMLSheetView()
+            }
+            .sheet(isPresented: $showExportShareSheet) {
+                if let exportedOPMLURL {
+                    ShareSheetView(activityItems: [exportedOPMLURL])
+                } else {
+                    ShareSheetView(activityItems: [viewModel.exportSubscriptionsOPML()])
+                }
+            }
+        }
+    }
+
+    private func exportOPML() {
+        do {
+            exportedOPMLURL = try viewModel.makeOPMLExportFileURL()
+            showExportShareSheet = true
+        } catch {
+            exportedOPMLURL = nil
+            showExportShareSheet = true
+        }
+    }
+}
+
+private struct PasteOPMLSheetView: View {
+    @Environment(ReadLocalViewModel.self) private var viewModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var opmlText = ""
+    @State private var isImporting = false
+    @State private var inlineError: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("OPML 2.0 XML") {
+                    TextEditor(text: $opmlText)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(minHeight: 200)
+                }
+
+                if let inlineError {
+                    Section {
+                        Label(inlineError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("Import OPML XML")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .disabled(isImporting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        submit()
+                    } label: {
+                        if isImporting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Import")
+                        }
+                    }
+                    .disabled(isImporting || opmlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+
+    private func submit() {
+        inlineError = nil
+        isImporting = true
+        Task {
+            defer { isImporting = false }
+            let ok = await viewModel.importOPML(xmlString: opmlText)
+            if ok {
+                dismiss()
+            } else {
+                inlineError = viewModel.errorMessage ?? "Invalid OPML XML."
+                viewModel.errorMessage = nil
             }
         }
     }

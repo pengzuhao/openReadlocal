@@ -9,6 +9,8 @@ final class ReadLocalViewModel {
     let shareQueue: ShareQueueStore
     let fetcher: FeedFetcher
     let exporter: MarkdownExporter
+    let imageCache: OfflineImageCache
+    let opmlCodec: OPMLCodec
 
     var articles: [Article] = []
     var subscriptions: [FeedSubscription] = []
@@ -28,12 +30,16 @@ final class ReadLocalViewModel {
         store: ArticleStore = ArticleStore(storageDirectory: ArticleStore.defaultStorageDirectory()),
         shareQueue: ShareQueueStore = ShareQueueStore(),
         fetcher: FeedFetcher = FeedFetcher(),
-        exporter: MarkdownExporter = MarkdownExporter()
+        exporter: MarkdownExporter = MarkdownExporter(),
+        imageCache: OfflineImageCache = OfflineImageCache(),
+        opmlCodec: OPMLCodec = OPMLCodec()
     ) {
         self.store = store
         self.shareQueue = shareQueue
         self.fetcher = fetcher
         self.exporter = exporter
+        self.imageCache = imageCache
+        self.opmlCodec = opmlCodec
     }
 
     func bootstrap() async {
@@ -345,6 +351,85 @@ final class ReadLocalViewModel {
             try await refreshFromStore()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - OPML 2.0 Import / Export
+
+    func exportSubscriptionsOPML() -> String {
+        opmlCodec.export(subscriptions: subscriptions, title: "ReadLocal Subscriptions")
+    }
+
+    func makeOPMLExportFileURL() throws -> URL {
+        let xml = exportSubscriptionsOPML()
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReadLocal-Subscriptions.opml")
+        try Data(xml.utf8).write(to: fileURL, options: [.atomic])
+        return fileURL
+    }
+
+    func importOPML(xmlString: String) async -> Bool {
+        do {
+            let document = try opmlCodec.parse(xmlString: xmlString)
+            guard !document.outlines.isEmpty else {
+                errorMessage = "No valid RSS/Atom feed URLs were found in this OPML document."
+                return false
+            }
+
+            let existingKeys = Set(subscriptions.map { FeedEntry.canonicalURLKey($0.feedURL) })
+            var importedCount = 0
+            var skippedCount = 0
+
+            for outline in document.outlines {
+                let key = FeedEntry.canonicalURLKey(outline.xmlURL)
+                if existingKeys.contains(key) {
+                    skippedCount += 1
+                    continue
+                }
+                let tags = outline.category.map { [$0] } ?? []
+                let sub = FeedSubscription(
+                    title: outline.title,
+                    feedURL: outline.xmlURL,
+                    siteURL: outline.htmlURL,
+                    defaultTags: tags
+                )
+                _ = try await store.saveSubscription(sub)
+                importedCount += 1
+            }
+
+            try await refreshFromStore()
+            if skippedCount > 0 {
+                statusBanner = "Imported \(importedCount) feed(s) from OPML (\(skippedCount) already subscribed)."
+            } else {
+                statusBanner = "Imported \(importedCount) feed(s) from OPML."
+            }
+            return true
+        } catch {
+            errorMessage = "OPML import failed: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func importOPML(from fileURL: URL) async -> Bool {
+        let accessed = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                fileURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        do {
+            let data = try Data(contentsOf: fileURL)
+            guard let xmlString = String(data: data, encoding: .utf8)
+                    ?? String(data: data, encoding: .utf16)
+                    ?? String(data: data, encoding: .isoLatin1) else {
+                errorMessage = "Could not decode OPML file as text."
+                return false
+            }
+            return await importOPML(xmlString: xmlString)
+        } catch {
+            errorMessage = "Could not read OPML file: \(error.localizedDescription)"
+            return false
         }
     }
 

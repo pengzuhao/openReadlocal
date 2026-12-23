@@ -117,7 +117,14 @@ public enum MarkdownBlockParser {
                 continue
             }
 
-            // Paragraph
+            // Standalone image line
+            if let image = parseStandaloneImage(trimmed) {
+                emit(.image(id: nextID, url: image.url, alt: image.alt))
+                i += 1
+                continue
+            }
+
+            // Paragraph (with inline image extraction if present)
             var paraLines: [String] = [trimmed]
             i += 1
             while i < lines.count {
@@ -128,17 +135,191 @@ public enum MarkdownBlockParser {
                     || nextTrimmed.hasPrefix(">")
                     || nextTrimmed.hasPrefix("|")
                     || nextTrimmed == "---"
+                    || nextTrimmed == "***"
+                    || nextTrimmed == "___"
                     || isUnorderedListItem(nextTrimmed)
-                    || parseOrderedListItem(nextTrimmed) != nil {
+                    || parseOrderedListItem(nextTrimmed) != nil
+                    || parseStandaloneImage(nextTrimmed) != nil {
                     break
                 }
                 paraLines.append(nextTrimmed)
                 i += 1
             }
-            emit(.paragraph(id: nextID, text: paraLines.joined(separator: " ")))
+
+            let joinedParagraph = paraLines.joined(separator: " ")
+            let segments = splitInlineImages(from: joinedParagraph)
+            for segment in segments {
+                switch segment {
+                case .text(let text):
+                    let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleaned.isEmpty {
+                        emit(.paragraph(id: nextID, text: cleaned))
+                    }
+                case .image(let url, let alt):
+                    emit(.image(id: nextID, url: url, alt: alt))
+                }
+            }
         }
 
         return blocks
+    }
+
+    private enum InlineSegment {
+        case text(String)
+        case image(url: String, alt: String)
+    }
+
+    private static func parseStandaloneImage(_ line: String) -> (url: String, alt: String)? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("![") else { return nil }
+        guard let parsed = parseImageToken(in: trimmed, from: trimmed.startIndex),
+              parsed.nextIndex == trimmed.endIndex else {
+            return nil
+        }
+        return (parsed.url, parsed.alt)
+    }
+
+    private static func splitInlineImages(from text: String) -> [InlineSegment] {
+        guard text.contains("![") else {
+            return [.text(text)]
+        }
+
+        var segments: [InlineSegment] = []
+        var textStart = text.startIndex
+        var cursor = text.startIndex
+
+        while cursor < text.endIndex {
+            if text[cursor] == "!" {
+                let next = text.index(after: cursor)
+                if next < text.endIndex && text[next] == "[",
+                   let parsed = parseImageToken(in: text, from: cursor) {
+                    if textStart < cursor {
+                        segments.append(.text(String(text[textStart..<cursor])))
+                    }
+                    segments.append(.image(url: parsed.url, alt: parsed.alt))
+                    cursor = parsed.nextIndex
+                    textStart = cursor
+                    continue
+                }
+            }
+            cursor = text.index(after: cursor)
+        }
+
+        if textStart < text.endIndex {
+            segments.append(.text(String(text[textStart..<text.endIndex])))
+        }
+
+        return segments
+    }
+
+    private static func parseImageToken(
+        in text: String,
+        from start: String.Index
+    ) -> (url: String, alt: String, nextIndex: String.Index)? {
+        guard start < text.endIndex, text[start] == "!" else { return nil }
+        let openBracket = text.index(after: start)
+        guard openBracket < text.endIndex, text[openBracket] == "[" else { return nil }
+
+        // Scan alt text up to matching unescaped ']'
+        var idx = text.index(after: openBracket)
+        var bracketDepth = 1
+        var alt = ""
+        while idx < text.endIndex && bracketDepth > 0 {
+            let ch = text[idx]
+            if ch == "\\" {
+                let escapedIdx = text.index(after: idx)
+                if escapedIdx < text.endIndex {
+                    alt.append(text[escapedIdx])
+                    idx = text.index(after: escapedIdx)
+                    continue
+                }
+            } else if ch == "[" {
+                bracketDepth += 1
+            } else if ch == "]" {
+                bracketDepth -= 1
+                if bracketDepth == 0 {
+                    break
+                }
+            }
+            alt.append(ch)
+            idx = text.index(after: idx)
+        }
+
+        guard bracketDepth == 0, idx < text.endIndex, text[idx] == "]" else { return nil }
+        let openParen = text.index(after: idx)
+        guard openParen < text.endIndex, text[openParen] == "(" else { return nil }
+
+        // Scan destination inside (...) supporting balanced parens and optional title
+        var destIdx = text.index(after: openParen)
+        while destIdx < text.endIndex && text[destIdx].isWhitespace {
+            destIdx = text.index(after: destIdx)
+        }
+        guard destIdx < text.endIndex else { return nil }
+
+        let rawURL: String
+        if text[destIdx] == "<" {
+            let urlStart = text.index(after: destIdx)
+            guard let closeAngle = text[urlStart...].firstIndex(of: ">") else { return nil }
+            rawURL = String(text[urlStart..<closeAngle]).trimmingCharacters(in: .whitespacesAndNewlines)
+            destIdx = text.index(after: closeAngle)
+            guard let closeParen = findClosingParen(in: text, from: destIdx) else { return nil }
+            guard !rawURL.isEmpty else { return nil }
+            return (rawURL, alt.trimmingCharacters(in: .whitespacesAndNewlines), text.index(after: closeParen))
+        } else {
+            var parenDepth = 0
+            var scan = destIdx
+            var urlEnd: String.Index?
+            var closeParen: String.Index?
+
+            while scan < text.endIndex {
+                let ch = text[scan]
+                if ch == "(" {
+                    parenDepth += 1
+                } else if ch == ")" {
+                    if parenDepth == 0 {
+                        if urlEnd == nil { urlEnd = scan }
+                        closeParen = scan
+                        break
+                    }
+                    parenDepth -= 1
+                } else if ch.isWhitespace && parenDepth == 0 {
+                    if urlEnd == nil { urlEnd = scan }
+                }
+                scan = text.index(after: scan)
+            }
+
+            guard let resolvedEnd = urlEnd, let resolvedClose = closeParen else { return nil }
+            rawURL = String(text[destIdx..<resolvedEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawURL.isEmpty else { return nil }
+            return (rawURL, alt.trimmingCharacters(in: .whitespacesAndNewlines), text.index(after: resolvedClose))
+        }
+    }
+
+    private static func findClosingParen(in text: String, from start: String.Index) -> String.Index? {
+        var idx = start
+        var inQuote: Character?
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if let q = inQuote {
+                if ch == "\\" {
+                    let next = text.index(after: idx)
+                    if next < text.endIndex {
+                        idx = text.index(after: next)
+                        continue
+                    }
+                } else if ch == q {
+                    inQuote = nil
+                }
+            } else {
+                if ch == "\"" || ch == "'" {
+                    inQuote = ch
+                } else if ch == ")" {
+                    return idx
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return nil
     }
 
     private static func parseHeading(_ line: String) -> (level: Int, text: String)? {
