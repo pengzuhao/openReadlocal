@@ -124,7 +124,9 @@ final class ReadLocalViewModel {
         } else {
             baseURL = nil
         }
-        let extracted = ArticleExtractor().extract(html: trimmed, baseURL: baseURL)
+        let extracted = await Task.detached(priority: .userInitiated) {
+            ArticleExtractor().extract(html: trimmed, baseURL: baseURL)
+        }.value
         var article = extracted.toArticle(sourceURL: baseURL, tags: tags)
         if let override = titleOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
             article.title = override
@@ -172,12 +174,19 @@ final class ReadLocalViewModel {
                     processedIDs.insert(item.id)
                 } else {
                     // Save offline placeholder bookmark so the shared link is never lost offline
+                    let safeURLString = item.url.absoluteString
+                        .replacingOccurrences(of: "(", with: "%28")
+                        .replacingOccurrences(of: ")", with: "%29")
+                        .replacingOccurrences(of: " ", with: "%20")
+                    let safeLabel = item.url.absoluteString
+                        .replacingOccurrences(of: "[", with: "\\[")
+                        .replacingOccurrences(of: "]", with: "\\]")
                     let fallback = Article(
                         title: item.title ?? item.url.host() ?? item.url.absoluteString,
                         sourceURL: item.url,
                         canonicalURL: item.url,
                         excerpt: item.note ?? "Saved from iOS Share Queue while offline.",
-                        markdownBody: "Saved offline from Share Sheet: [\(item.url.absoluteString)](\(item.url.absoluteString))",
+                        markdownBody: "Saved offline from Share Sheet: [\(safeLabel)](\(safeURLString))",
                         tags: item.tags
                     )
                     _ = try await store.saveArticle(fallback)
@@ -313,7 +322,9 @@ final class ReadLocalViewModel {
 
     func importRawFeedXML(_ xml: String, tags: [String]) async -> Bool {
         do {
-            let parsed = try FeedParser().parse(xmlString: xml)
+            let parsed = try await Task.detached(priority: .userInitiated) {
+                try FeedParser().parse(xmlString: xml)
+            }.value
             let summary = try await store.ingest(feed: parsed, defaultTags: tags)
             try await refreshFromStore()
             statusBanner = "Imported \(summary.insertedCount) article(s) from \"\(parsed.title)\" (\(summary.skippedDuplicateCount) duplicates skipped)."
@@ -370,7 +381,10 @@ final class ReadLocalViewModel {
 
     func importOPML(xmlString: String) async -> Bool {
         do {
-            let document = try opmlCodec.parse(xmlString: xmlString)
+            let codec = opmlCodec
+            let document = try await Task.detached(priority: .userInitiated) {
+                try codec.parse(xmlString: xmlString)
+            }.value
             guard !document.outlines.isEmpty else {
                 errorMessage = "No valid RSS/Atom feed URLs were found in this OPML document."
                 return false
@@ -419,7 +433,14 @@ final class ReadLocalViewModel {
         }
 
         do {
-            let data = try Data(contentsOf: fileURL)
+            let maxBytes = OPMLCodec.defaultMaxXMLBytes
+            let data = try await Task.detached(priority: .userInitiated) {
+                let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey])
+                if let size = values?.fileSize, size > maxBytes {
+                    throw OPMLCodecError.invalidXML("OPML file exceeds maximum allowed size (\(maxBytes / (1024 * 1024)) MB).")
+                }
+                return try Data(contentsOf: fileURL)
+            }.value
             guard let xmlString = String(data: data, encoding: .utf8)
                     ?? String(data: data, encoding: .utf16)
                     ?? String(data: data, encoding: .isoLatin1) else {

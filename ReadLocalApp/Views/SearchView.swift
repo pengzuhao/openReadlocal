@@ -75,12 +75,20 @@ struct SearchView: View {
                 ReaderView(articleID: articleID)
             }
             .searchable(text: $query, prompt: "Search articles, code, tags, highlights...")
-            .onChange(of: query) { _, _ in runSearch() }
-            .onChange(of: scope) { _, _ in runSearch() }
+            .task(id: "\(query)|\(scope.rawValue)") {
+                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    await viewModel.performSearch(query: "", status: nil, favoritesOnly: false)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { return }
+                await runSearch()
+            }
         }
     }
 
-    private func runSearch() {
+    private func runSearch() async {
         let status: ReadingStatus?
         let favoritesOnly: Bool
         switch scope {
@@ -97,9 +105,7 @@ struct SearchView: View {
             status = nil
             favoritesOnly = true
         }
-        Task {
-            await viewModel.performSearch(query: query, status: status, favoritesOnly: favoritesOnly)
-        }
+        await viewModel.performSearch(query: query, status: status, favoritesOnly: favoritesOnly)
     }
 
     private func badgeLabel(for field: SearchMatchField) -> String {

@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose a new offline-first reading, feed, highlight, or export capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ReadLocal is offline-first, zero-subscription, and zero-third-party-dependency. Tell us about the workflow problem you want to solve!
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Reading Pain Point
+      description: What frustrates you today or slows down your reading/note-taking workflow?
+      placeholder: e.g., When reading long API specs offline, I want a table-of-contents jump menu...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this working in ReadLocalCore and/or ReadLocalApp.
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Likely Scope
+      options:
+        - ReadLocalCore (Extraction / Feeds / Storage / Export)
+        - ReadLocalApp (SwiftUI Reader / UI / Preferences)
+        - ReadLocalShareExtension (iOS Share Sheet)
+        - Documentation / Developer Experience
+    validations:
+      required: true
+  - type: checkboxes
+    id: alignment
+    attributes:
+      label: Project Alignment
+      options:
+        - label: Works fully offline without requiring cloud accounts or third-party dependencies
+          required: false
+        - label: I would be interested in helping implement or test a PR for this
+          required: false

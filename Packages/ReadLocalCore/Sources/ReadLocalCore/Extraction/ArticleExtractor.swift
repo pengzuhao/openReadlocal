@@ -262,12 +262,16 @@ public struct ArticleExtractor: Sendable {
     private func extractCanonicalURL(from doc: HTMLNode, baseURL: URL?) -> URL? {
         if let linkNode = findFirst(in: doc, where: { node in
             node.tag == "link" && (node.attr("rel")?.lowercased().split(separator: " ").contains("canonical") == true)
-        }), let href = linkNode.attr("href")?.trimmingCharacters(in: .whitespacesAndNewlines), !href.isEmpty {
-            return URL(string: href, relativeTo: baseURL)?.absoluteURL
+        }), let href = linkNode.attr("href")?.trimmingCharacters(in: .whitespacesAndNewlines), !href.isEmpty,
+           let resolved = URL(string: href, relativeTo: baseURL)?.absoluteURL,
+           URLSecurityValidator.isSafeHTTPURL(resolved) {
+            return resolved
         }
 
-        if let ogURL = extractMetaContent(from: doc, names: ["og:url"]), !ogURL.isEmpty {
-            return URL(string: ogURL, relativeTo: baseURL)?.absoluteURL
+        if let ogURL = extractMetaContent(from: doc, names: ["og:url"]), !ogURL.isEmpty,
+           let resolved = URL(string: ogURL, relativeTo: baseURL)?.absoluteURL,
+           URLSecurityValidator.isSafeHTTPURL(resolved) {
+            return resolved
         }
 
         return nil
@@ -396,8 +400,7 @@ public struct ArticleExtractor: Sendable {
 
         // Strip <header> outside <article>/<main> if it does not itself contain <article>/<main>
         if tag == "header" && !insideArticle {
-            let containsPrimary = findFirst(in: node, where: { $0.tag == "article" || $0.tag == "main" }) != nil
-            if !containsPrimary {
+            if !node.containsPrimaryContainer {
                 return true
             }
         }
@@ -418,8 +421,7 @@ public struct ArticleExtractor: Sendable {
                 for noise in Self.noiseTokens {
                     if tokens.contains(noise) || hasPrefixedNoiseToken(tokens, noise: noise) {
                         // Safety check: don't accidentally drop a huge wrapper containing <article> or <main>
-                        let wrapsArticle = findFirst(in: node, where: { $0.tag == "article" || $0.tag == "main" }) != nil
-                        if !wrapsArticle {
+                        if !node.containsPrimaryContainer {
                             return true
                         }
                     }
@@ -449,46 +451,7 @@ public struct ArticleExtractor: Sendable {
         return tokens.contains { $0.hasPrefix(noise) || $0.hasSuffix(noise) }
     }
 
-    private func selectMainContainer(in root: HTMLNode) -> HTMLNode? {
-        if let article = findBestCandidate(in: root, matching: { $0.tag == "article" }) {
-            return article
-        }
-        if let main = findBestCandidate(in: root, matching: { $0.tag == "main" || $0.attr("role")?.lowercased() == "main" }) {
-            return main
-        }
-
-        var bestNode: HTMLNode?
-        var bestScore: Double = 0
-        walk(root) { node in
-            guard let tag = node.tag, ["div", "section"].contains(tag) else { return }
-            let score = scoreContentNode(node)
-            if score > bestScore {
-                bestScore = score
-                bestNode = node
-            }
-        }
-
-        if let bestNode, bestScore >= 120 {
-            return bestNode
-        }
-        return root
-    }
-
-    private func findBestCandidate(in root: HTMLNode, matching predicate: (HTMLNode) -> Bool) -> HTMLNode? {
-        var best: HTMLNode?
-        var bestScore: Double = -1
-        walk(root) { node in
-            guard predicate(node) else { return }
-            let score = scoreContentNode(node)
-            if score > bestScore {
-                bestScore = score
-                best = node
-            }
-        }
-        return best
-    }
-
-    private func scoreContentNode(_ node: HTMLNode) -> Double {
+    private struct ContentMetrics {
         var paragraphCount = 0
         var codeBlockCount = 0
         var headingCount = 0
@@ -496,38 +459,86 @@ public struct ArticleExtractor: Sendable {
         var totalTextLength = 0
         var linkTextLength = 0
 
-        func traverse(_ current: HTMLNode, insideLink: Bool) {
-            switch current.kind {
+        mutating func add(_ other: ContentMetrics) {
+            paragraphCount += other.paragraphCount
+            codeBlockCount += other.codeBlockCount
+            headingCount += other.headingCount
+            tableCount += other.tableCount
+            totalTextLength += other.totalTextLength
+            linkTextLength += other.linkTextLength
+        }
+
+        var score: Double {
+            let linkDensity = totalTextLength > 0 ? Double(linkTextLength) / Double(totalTextLength) : 0
+            let rawScore = Double(totalTextLength)
+                + Double(paragraphCount) * 80.0
+                + Double(codeBlockCount) * 180.0
+                + Double(headingCount) * 40.0
+                + Double(tableCount) * 120.0
+            return rawScore * (1.0 - min(linkDensity, 0.85))
+        }
+    }
+
+    private func selectMainContainer(in root: HTMLNode) -> HTMLNode? {
+        var bestArticle: (node: HTMLNode, score: Double)?
+        var bestMain: (node: HTMLNode, score: Double)?
+        var bestDiv: (node: HTMLNode, score: Double)?
+
+        @discardableResult
+        func compute(_ node: HTMLNode, insideLink: Bool) -> ContentMetrics {
+            var metrics = ContentMetrics()
+            switch node.kind {
             case .text(let str):
                 let len = str.trimmingCharacters(in: .whitespacesAndNewlines).count
-                totalTextLength += len
+                metrics.totalTextLength = len
                 if insideLink {
-                    linkTextLength += len
+                    metrics.linkTextLength = len
                 }
+                return metrics
             case .element(let tag, _):
-                if tag == "p" { paragraphCount += 1 }
-                if tag == "pre" { codeBlockCount += 1 }
-                if ["h1", "h2", "h3", "h4"].contains(tag) { headingCount += 1 }
-                if tag == "table" { tableCount += 1 }
+                if tag == "p" { metrics.paragraphCount += 1 }
+                if tag == "pre" { metrics.codeBlockCount += 1 }
+                if ["h1", "h2", "h3", "h4"].contains(tag) { metrics.headingCount += 1 }
+                if tag == "table" { metrics.tableCount += 1 }
                 let nowInLink = insideLink || tag == "a"
-                for child in current.children {
-                    traverse(child, insideLink: nowInLink)
+                for child in node.children {
+                    metrics.add(compute(child, insideLink: nowInLink))
                 }
+                let score = metrics.score
+                if tag == "article" {
+                    if bestArticle == nil || score > bestArticle!.score {
+                        bestArticle = (node, score)
+                    }
+                } else if tag == "main" || node.attr("role")?.lowercased() == "main" {
+                    if bestMain == nil || score > bestMain!.score {
+                        bestMain = (node, score)
+                    }
+                } else if tag == "div" || tag == "section" {
+                    if bestDiv == nil || score > bestDiv!.score {
+                        bestDiv = (node, score)
+                    }
+                }
+                return metrics
             case .document:
-                for child in current.children {
-                    traverse(child, insideLink: insideLink)
+                for child in node.children {
+                    metrics.add(compute(child, insideLink: insideLink))
                 }
+                return metrics
             }
         }
 
-        traverse(node, insideLink: false)
-        let linkDensity = totalTextLength > 0 ? Double(linkTextLength) / Double(totalTextLength) : 0
-        let rawScore = Double(totalTextLength)
-            + Double(paragraphCount) * 80.0
-            + Double(codeBlockCount) * 180.0
-            + Double(headingCount) * 40.0
-            + Double(tableCount) * 120.0
-        return rawScore * (1.0 - min(linkDensity, 0.85))
+        _ = compute(root, insideLink: false)
+
+        if let bestArticle {
+            return bestArticle.node
+        }
+        if let bestMain {
+            return bestMain.node
+        }
+        if let bestDiv, bestDiv.score >= 120 {
+            return bestDiv.node
+        }
+        return root
     }
 
     // MARK: - Tree Helpers
@@ -565,6 +576,12 @@ public struct ArticleExtractor: Sendable {
 // MARK: - Lightweight HTML Tree & Parser
 
 private struct HTMLNode {
+    private static let blockElementTags: Set<String> = [
+        "p", "div", "section", "article", "main", "header", "figure", "figcaption",
+        "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote",
+        "ul", "ol", "li", "table", "hr", "dl", "dt", "dd"
+    ]
+
     enum Kind {
         case document
         case element(tag: String, attributes: [String: String])
@@ -573,6 +590,36 @@ private struct HTMLNode {
 
     let kind: Kind
     var children: [HTMLNode]
+    var containsPrimaryContainer: Bool
+    var containsBlockDescendant: Bool
+
+    init(kind: Kind, children: [HTMLNode]) {
+        self.kind = kind
+        self.children = children
+        let selfIsPrimary: Bool
+        if case .element(let tag, _) = kind {
+            selfIsPrimary = (tag == "article" || tag == "main")
+        } else {
+            selfIsPrimary = false
+        }
+        self.containsPrimaryContainer = selfIsPrimary || children.contains(where: \.containsPrimaryContainer)
+        self.containsBlockDescendant = children.contains(where: { $0.isBlockSelf || $0.containsBlockDescendant })
+    }
+
+    mutating func appendChild(_ child: HTMLNode) {
+        if child.containsPrimaryContainer {
+            containsPrimaryContainer = true
+        }
+        if child.isBlockSelf || child.containsBlockDescendant {
+            containsBlockDescendant = true
+        }
+        children.append(child)
+    }
+
+    var isBlockSelf: Bool {
+        guard let tag else { return false }
+        return Self.blockElementTags.contains(tag)
+    }
 
     var tag: String? {
         if case .element(let tag, _) = kind {
@@ -612,9 +659,10 @@ private enum HTMLMiniParser {
     static func parse(_ html: String) -> HTMLNode {
         var stack: [HTMLNode] = [HTMLNode(kind: .document, children: [])]
         var index = html.startIndex
+        var noClosingAngleAhead = false
 
         while index < html.endIndex {
-            if html[index] == "<" {
+            if html[index] == "<" && !noClosingAngleAhead {
                 // Comment
                 if html[index...].hasPrefix("<!--") {
                     if let endComment = html.range(of: "-->", range: html.index(index, offsetBy: 4, limitedBy: html.endIndex).map { $0..<html.endIndex } ?? index..<html.endIndex) {
@@ -644,53 +692,67 @@ private enum HTMLMiniParser {
                         closeTag(rawName, in: &stack)
                         index = html.index(after: close)
                         continue
+                    } else {
+                        noClosingAngleAhead = true
                     }
                 }
 
                 // Opening tag
-                if let parsed = parseOpeningTag(in: html, from: index) {
-                    let tag = parsed.tag
-                    handleImplicitClosing(forOpening: tag, in: &stack)
+                if !noClosingAngleAhead {
+                    switch parseOpeningTag(in: html, from: index) {
+                    case .parsed(let parsed):
+                        let tag = parsed.tag
+                        handleImplicitClosing(forOpening: tag, in: &stack)
 
-                    let element = HTMLNode(kind: .element(tag: tag, attributes: parsed.attributes), children: [])
-                    index = parsed.nextIndex
+                        let element = HTMLNode(kind: .element(tag: tag, attributes: parsed.attributes), children: [])
+                        index = parsed.nextIndex
 
-                    if parsed.selfClosing || voidTags.contains(tag) {
-                        stack[stack.count - 1].children.append(element)
-                    } else if rawTextTags.contains(tag) {
-                        // Consume until matching closing tag
-                        let closingNeedle = "</\(tag)"
-                        if let closeRange = html.range(of: closingNeedle, options: .caseInsensitive, range: index..<html.endIndex),
-                           let closeGT = html[closeRange.upperBound...].firstIndex(of: ">") {
-                            index = html.index(after: closeGT)
+                        if parsed.selfClosing || voidTags.contains(tag) {
+                            stack[stack.count - 1].appendChild(element)
+                        } else if rawTextTags.contains(tag) {
+                            // Consume until matching closing tag
+                            let closingNeedle = "</\(tag)"
+                            if let closeRange = html.range(of: closingNeedle, options: .caseInsensitive, range: index..<html.endIndex),
+                               let closeGT = html[closeRange.upperBound...].firstIndex(of: ">") {
+                                index = html.index(after: closeGT)
+                            } else {
+                                index = html.endIndex
+                            }
+                            stack[stack.count - 1].appendChild(element)
+                        } else if stack.count >= maxHardDepth
+                            || (stack.count >= maxContainerDepth && flattenableWrapperTags.contains(tag)) {
+                            // Flatten excessively deep malformed HTML without dropping inner content
+                            // or risking recursive stack overflow.
                         } else {
-                            index = html.endIndex
+                            stack.append(element)
                         }
-                        stack[stack.count - 1].children.append(element)
-                    } else if stack.count >= maxHardDepth
-                        || (stack.count >= maxContainerDepth && flattenableWrapperTags.contains(tag)) {
-                        // Flatten excessively deep malformed HTML without dropping inner content
-                        // or risking recursive stack overflow.
-                    } else {
-                        stack.append(element)
+                        continue
+                    case .unterminatedAtEOF:
+                        noClosingAngleAhead = true
+                    case .notATag:
+                        break
                     }
-                    continue
                 }
             }
 
             // Text node
-            let nextTagStart = html[html.index(after: index)...].firstIndex(of: "<") ?? html.endIndex
+            let nextTagStart: String.Index
+            if noClosingAngleAhead {
+                nextTagStart = html.endIndex
+            } else {
+                nextTagStart = html[html.index(after: index)...].firstIndex(of: "<") ?? html.endIndex
+            }
             let rawText = String(html[index..<nextTagStart])
             let decoded = HTMLEntityDecoder.decode(rawText)
             if !decoded.isEmpty {
-                stack[stack.count - 1].children.append(HTMLNode(kind: .text(decoded), children: []))
+                stack[stack.count - 1].appendChild(HTMLNode(kind: .text(decoded), children: []))
             }
             index = nextTagStart
         }
 
         while stack.count > 1 {
             let finished = stack.removeLast()
-            stack[stack.count - 1].children.append(finished)
+            stack[stack.count - 1].appendChild(finished)
         }
         return stack[0]
     }
@@ -701,7 +763,7 @@ private enum HTMLMiniParser {
         }
         while stack.count > matchIdx {
             let finished = stack.removeLast()
-            stack[stack.count - 1].children.append(finished)
+            stack[stack.count - 1].appendChild(finished)
         }
     }
 
@@ -725,9 +787,15 @@ private enum HTMLMiniParser {
         let nextIndex: String.Index
     }
 
-    private static func parseOpeningTag(in html: String, from start: String.Index) -> ParsedTag? {
+    private enum ParseOpeningTagResult {
+        case parsed(ParsedTag)
+        case notATag
+        case unterminatedAtEOF
+    }
+
+    private static func parseOpeningTag(in html: String, from start: String.Index) -> ParseOpeningTagResult {
         var idx = html.index(after: start)
-        guard idx < html.endIndex else { return nil }
+        guard idx < html.endIndex else { return .unterminatedAtEOF }
 
         // Read tag name
         let nameStart = idx
@@ -739,7 +807,7 @@ private enum HTMLMiniParser {
                 break
             }
         }
-        guard idx > nameStart else { return nil }
+        guard idx > nameStart else { return .notATag }
         let tagName = html[nameStart..<idx].lowercased()
 
         var attributes: [String: String] = [:]
@@ -750,7 +818,7 @@ private enum HTMLMiniParser {
             guard idx < html.endIndex else { break }
 
             if html[idx] == ">" {
-                return ParsedTag(tag: tagName, attributes: attributes, selfClosing: selfClosing, nextIndex: html.index(after: idx))
+                return .parsed(ParsedTag(tag: tagName, attributes: attributes, selfClosing: selfClosing, nextIndex: html.index(after: idx)))
             }
             if html[idx] == "/" {
                 selfClosing = true
@@ -802,7 +870,7 @@ private enum HTMLMiniParser {
             attributes[attrName] = attrValue
         }
 
-        return nil
+        return .unterminatedAtEOF
     }
 
     private static func skipWhitespace(in html: String, index: inout String.Index) {
@@ -936,21 +1004,11 @@ private struct HTMLToMarkdownRenderer {
     }
 
     private func isBlockElement(_ node: HTMLNode) -> Bool {
-        guard let tag = node.tag else { return false }
-        return [
-            "p", "div", "section", "article", "main", "header", "figure", "figcaption",
-            "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote",
-            "ul", "ol", "li", "table", "hr", "dl", "dt", "dd"
-        ].contains(tag)
+        node.isBlockSelf
     }
 
     private func containsBlockElement(_ node: HTMLNode) -> Bool {
-        for child in node.children {
-            if isBlockElement(child) || containsBlockElement(child) {
-                return true
-            }
-        }
-        return false
+        node.containsBlockDescendant
     }
 
     private mutating func renderPreBlock(_ preNode: HTMLNode) -> String? {
@@ -973,9 +1031,31 @@ private struct HTMLToMarkdownRenderer {
 
         codeBlocks.append(ExtractedCodeBlock(language: language, code: code))
 
-        let fence = code.contains("```") ? "````" : "```"
-        let langTag = language ?? ""
+        let fenceLength = max(3, longestBacktickRun(in: code) + 1)
+        let fence = String(repeating: "`", count: fenceLength)
+        let langTag = sanitizeCodeFenceLanguage(language)
         return "\(fence)\(langTag)\n\(code)\n\(fence)"
+    }
+
+    private func longestBacktickRun(in text: String) -> Int {
+        var maxRun = 0
+        var current = 0
+        for ch in text {
+            if ch == "`" {
+                current += 1
+                if current > maxRun { maxRun = current }
+            } else {
+                current = 0
+            }
+        }
+        return maxRun
+    }
+
+    private func sanitizeCodeFenceLanguage(_ language: String?) -> String {
+        guard let language else { return "" }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "+#-_."))
+        let scalars = language.unicodeScalars.filter { allowed.contains($0) }
+        return String(String.UnicodeScalarView(scalars).prefix(32))
     }
 
     private func detectLanguage(preNode: HTMLNode, codeNode: HTMLNode?) -> String? {
@@ -1192,27 +1272,99 @@ private struct HTMLToMarkdownRenderer {
                 return inner.isEmpty ? "" : "~~\(inner)~~"
             case "a":
                 let inner = renderInlineChildren(of: node).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let href = attrs["href"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !href.isEmpty,
-                      !href.lowercased().hasPrefix("javascript:") else {
+                guard let safeURL = sanitizeAnchorURL(attrs["href"]) else {
                     return inner
                 }
-                let resolved = URL(string: href, relativeTo: baseURL)?.absoluteString ?? href
+                let encodedDestination = escapeMarkdownURLDestination(safeURL)
                 if inner.isEmpty {
-                    return resolved
+                    return encodedDestination
                 }
-                return "[\(inner)](\(resolved))"
+                let safeLabel = escapeMarkdownBracketText(inner)
+                return "[\(safeLabel)](\(encodedDestination))"
             case "img":
-                guard let src = attrs["src"]?.trimmingCharacters(in: .whitespacesAndNewlines), !src.isEmpty else {
+                guard let safeSrc = sanitizeImageURL(attrs["src"]) else {
                     return ""
                 }
-                let alt = attrs["alt"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let resolved = URL(string: src, relativeTo: baseURL)?.absoluteString ?? src
-                return "![\(alt)](\(resolved))"
+                let rawAlt = attrs["alt"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let safeAlt = escapeMarkdownBracketText(
+                    normalizeInlineWhitespace(rawAlt).trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+                let encodedDestination = escapeMarkdownURLDestination(safeSrc)
+                return "![\(safeAlt)](\(encodedDestination))"
             default:
                 return node.children.map { renderInline($0) }.joined()
             }
         }
+    }
+
+    private func sanitizeAnchorURL(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return nil
+        }
+        guard let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL else {
+            return nil
+        }
+        guard let scheme = resolved.scheme?.lowercased() else { return nil }
+        if scheme == "http" || scheme == "https" {
+            return URLSecurityValidator.isSafeHTTPURL(resolved) ? resolved.absoluteString : nil
+        }
+        if scheme == "mailto" {
+            return resolved.absoluteString
+        }
+        return nil
+    }
+
+    private func sanitizeImageURL(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return nil
+        }
+        guard let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL,
+              URLSecurityValidator.isSafeHTTPURL(resolved) else {
+            return nil
+        }
+        return resolved.absoluteString
+    }
+
+    private func escapeMarkdownBracketText(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        for ch in text {
+            switch ch {
+            case "[", "]":
+                out.append("\\")
+                out.append(ch)
+            case "\r", "\n":
+                out.append(" ")
+            default:
+                out.append(ch)
+            }
+        }
+        return out
+    }
+
+    private func escapeMarkdownURLDestination(_ urlString: String) -> String {
+        var out = ""
+        out.reserveCapacity(urlString.count)
+        for ch in urlString {
+            switch ch {
+            case "(": out.append("%28")
+            case ")": out.append("%29")
+            case " ": out.append("%20")
+            case "<": out.append("%3C")
+            case ">": out.append("%3E")
+            case "\"": out.append("%22")
+            case "'": out.append("%27")
+            case "\\": out.append("%5C")
+            default: out.append(ch)
+            }
+        }
+        return out
     }
 
     private func normalizeInlineWhitespace(_ text: String) -> String {
@@ -1234,10 +1386,21 @@ private struct HTMLToMarkdownRenderer {
     }
 
     private func cleanupInlineResult(_ raw: String) -> String {
-        let lines = raw.components(separatedBy: "\n").map { line in
-            var collapsed = line.trimmingCharacters(in: .whitespaces)
-            while collapsed.contains("  ") {
-                collapsed = collapsed.replacingOccurrences(of: "  ", with: " ")
+        let lines = raw.components(separatedBy: "\n").map { line -> String in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            var collapsed = ""
+            collapsed.reserveCapacity(trimmed.count)
+            var lastWasSpace = false
+            for ch in trimmed {
+                if ch == " " || ch == "\t" {
+                    if !lastWasSpace {
+                        collapsed.append(" ")
+                        lastWasSpace = true
+                    }
+                } else {
+                    collapsed.append(ch)
+                    lastWasSpace = false
+                }
             }
             return collapsed
         }

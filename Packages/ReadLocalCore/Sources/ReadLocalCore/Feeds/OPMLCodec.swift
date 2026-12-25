@@ -56,7 +56,13 @@ public enum OPMLCodecError: Error, LocalizedError, Sendable, Equatable {
 }
 
 public struct OPMLCodec: Sendable {
-    public init() {}
+    public static let defaultMaxXMLBytes = 10 * 1024 * 1024 // 10 MB
+
+    private let maxXMLBytes: Int
+
+    public init(maxXMLBytes: Int = OPMLCodec.defaultMaxXMLBytes) {
+        self.maxXMLBytes = max(1024, maxXMLBytes)
+    }
 
     // MARK: - Export (OPML 2.0)
 
@@ -113,6 +119,12 @@ public struct OPMLCodec: Sendable {
         guard !data.isEmpty else {
             throw OPMLCodecError.emptyData
         }
+        guard data.count <= maxXMLBytes else {
+            throw OPMLCodecError.invalidXML("OPML XML exceeds maximum allowed size (\(maxXMLBytes) bytes).")
+        }
+        if XMLSecurityUtilities.containsPrologEntityDeclaration(in: data) {
+            throw OPMLCodecError.invalidXML("XML DTD entity declarations are not permitted.")
+        }
 
         let delegate = OPMLXMLParserDelegate()
         let parser = XMLParser(data: data)
@@ -123,6 +135,9 @@ public struct OPMLCodec: Sendable {
         parser.delegate = delegate
 
         let ok = parser.parse()
+        if let securityError = delegate.securityRejectionReason {
+            throw OPMLCodecError.invalidXML(securityError)
+        }
         if !ok {
             let reason = parser.parserError?.localizedDescription ?? "Unknown XML parse error"
             throw OPMLCodecError.invalidXML(reason)
@@ -139,14 +154,18 @@ public struct OPMLCodec: Sendable {
     public static func escapeXML(_ raw: String) -> String {
         var escaped = ""
         escaped.reserveCapacity(raw.count)
-        for ch in raw {
-            switch ch {
-            case "&": escaped.append("&amp;")
-            case "<": escaped.append("&lt;")
-            case ">": escaped.append("&gt;")
-            case "\"": escaped.append("&quot;")
-            case "'": escaped.append("&apos;")
-            default: escaped.append(ch)
+        for scalar in raw.unicodeScalars {
+            // Strip illegal XML 1.0 C0 control characters (only TAB, LF, CR are valid < 0x20)
+            if scalar.value < 0x20 && scalar.value != 0x09 && scalar.value != 0x0A && scalar.value != 0x0D {
+                continue
+            }
+            switch scalar.value {
+            case 0x26: escaped.append("&amp;")
+            case 0x3C: escaped.append("&lt;")
+            case 0x3E: escaped.append("&gt;")
+            case 0x22: escaped.append("&quot;")
+            case 0x27: escaped.append("&apos;")
+            default: escaped.unicodeScalars.append(scalar)
             }
         }
         return escaped
@@ -162,10 +181,14 @@ public struct OPMLCodec: Sendable {
 }
 
 private final class OPMLXMLParserDelegate: NSObject, XMLParserDelegate {
+    private static let maxOutlines = 10_000
+    private static let maxTextLength = 64 * 1024
+
     private var sawOPMLRoot = false
     private var inHead = false
     private var currentElement = ""
     private var currentText = ""
+    private(set) var securityRejectionReason: String?
 
     private var documentTitle = "Imported Subscriptions"
     private var documentDateCreated: Date?
@@ -174,6 +197,21 @@ private final class OPMLXMLParserDelegate: NSObject, XMLParserDelegate {
     private var outlineStack: [String?] = []
     private var outlines: [OPMLOutline] = []
     private var seenFeedKeys = Set<String>()
+
+    func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
+        securityRejectionReason = "XML internal entity declarations (<!ENTITY \(name)>) are not permitted."
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String, publicID: String?, systemID: String?) {
+        securityRejectionReason = "XML external entity declarations (<!ENTITY \(name)>) are not permitted."
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, foundUnparsedEntityDeclarationWithName name: String, publicID: String?, systemID: String?, notationName: String?) {
+        securityRejectionReason = "XML unparsed entity declarations (<!ENTITY \(name)>) are not permitted."
+        parser.abortParsing()
+    }
 
     func parser(
         _ parser: XMLParser,
@@ -204,7 +242,7 @@ private final class OPMLXMLParserDelegate: NSObject, XMLParserDelegate {
 
             if let rawXMLURL, !rawXMLURL.isEmpty {
                 // Feed outline leaf
-                if let xmlURL = Self.parseHTTPURL(rawXMLURL) {
+                if outlines.count < Self.maxOutlines, let xmlURL = Self.parseHTTPURL(rawXMLURL) {
                     let key = FeedEntry.canonicalURLKey(xmlURL)
                     if !seenFeedKeys.contains(key) {
                         seenFeedKeys.insert(key)
@@ -231,7 +269,16 @@ private final class OPMLXMLParserDelegate: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        currentText.append(string)
+        if currentText.count + string.count <= Self.maxTextLength {
+            currentText.append(string)
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        if let str = String(data: CDATABlock, encoding: .utf8) ?? String(data: CDATABlock, encoding: .isoLatin1),
+           currentText.count + str.count <= Self.maxTextLength {
+            currentText.append(str)
+        }
     }
 
     func parser(
@@ -273,9 +320,7 @@ private final class OPMLXMLParserDelegate: NSObject, XMLParserDelegate {
     private static func parseHTTPURL(_ raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host(), !host.isEmpty else {
+              URLSecurityValidator.isSafeHTTPURL(url) else {
             return nil
         }
         return url

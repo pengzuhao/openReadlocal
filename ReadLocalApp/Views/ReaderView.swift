@@ -28,6 +28,10 @@ struct ReaderView: View {
     @State private var inspectedHighlight: Highlight?
     @State private var newTagText = ""
 
+    // Cached parsed Markdown blocks (avoids re-parsing on every scroll progress update)
+    @State private var cachedMarkdownSource: String = ""
+    @State private var parsedBlocks: [ReaderBlock] = []
+
     // Automatic scroll reading-progress state
     @State private var readingProgress: Double = 0
     @State private var lastPersistedProgress: Double = 0
@@ -102,6 +106,12 @@ struct ReaderView: View {
             if let article {
                 readingProgress = article.readingProgress
                 lastPersistedProgress = article.readingProgress
+                updateParsedBlocksIfNeeded(for: article.markdownBody)
+            }
+        }
+        .onChange(of: article?.markdownBody) { _, newBody in
+            if let newBody {
+                updateParsedBlocksIfNeeded(for: newBody)
             }
         }
         .onDisappear {
@@ -115,9 +125,17 @@ struct ReaderView: View {
         }
     }
 
+    private func updateParsedBlocksIfNeeded(for markdown: String) {
+        guard markdown != cachedMarkdownSource else { return }
+        cachedMarkdownSource = markdown
+        parsedBlocks = MarkdownBlockParser.parse(markdown)
+    }
+
     @ViewBuilder
     private func readerScrollBody(for article: Article) -> some View {
-        let blocks = MarkdownBlockParser.parse(article.markdownBody)
+        let blocks = cachedMarkdownSource == article.markdownBody
+            ? parsedBlocks
+            : MarkdownBlockParser.parse(article.markdownBody)
 
         ScrollViewReader { scrollProxy in
             VStack(spacing: 0) {

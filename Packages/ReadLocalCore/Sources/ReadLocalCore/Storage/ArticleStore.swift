@@ -29,6 +29,7 @@ public enum ArticleStoreError: Error, LocalizedError, Sendable, Equatable {
     case articleNotFound(UUID)
     case highlightNotFound(UUID)
     case feedNotFound(UUID)
+    case unsafeStoragePath(String)
 
     public var errorDescription: String? {
         switch self {
@@ -38,6 +39,8 @@ public enum ArticleStoreError: Error, LocalizedError, Sendable, Equatable {
             return "Highlight not found: \(id.uuidString)"
         case .feedNotFound(let id):
             return "Feed subscription not found: \(id.uuidString)"
+        case .unsafeStoragePath(let path):
+            return "Refused to access unsafe storage path: \(path)"
         }
     }
 }
@@ -65,6 +68,7 @@ public actor ArticleStore {
     private let vaultFileURL: URL
     private var snapshot: VaultSnapshot
     private var isLoaded = false
+    public private(set) var lastCorruptedVaultBackupURL: URL?
 
     public init(storageDirectory: URL) {
         self.storageDirectory = storageDirectory
@@ -86,22 +90,56 @@ public actor ArticleStore {
     }
 
     public func reload() throws {
+        if FileSecurityUtilities.isSymbolicLink(at: storageDirectory)
+            || FileSecurityUtilities.isSymbolicLink(at: vaultFileURL) {
+            throw ArticleStoreError.unsafeStoragePath(vaultFileURL.lastPathComponent)
+        }
         if !FileManager.default.fileExists(atPath: vaultFileURL.path) {
             snapshot = VaultSnapshot()
             isLoaded = true
             return
         }
         let data = try Data(contentsOf: vaultFileURL)
+        guard !data.isEmpty else {
+            lastCorruptedVaultBackupURL = FileSecurityUtilities.quarantineCorruptedFile(at: vaultFileURL)
+            snapshot = VaultSnapshot()
+            isLoaded = true
+            return
+        }
         let decoder = Self.makeDecoder()
-        snapshot = try decoder.decode(VaultSnapshot.self, from: data)
-        isLoaded = true
+        do {
+            snapshot = try decoder.decode(VaultSnapshot.self, from: data)
+            isLoaded = true
+        } catch {
+            // Quarantine corrupted vault so user data is preserved and app remains usable
+            lastCorruptedVaultBackupURL = FileSecurityUtilities.quarantineCorruptedFile(at: vaultFileURL)
+            snapshot = VaultSnapshot()
+            isLoaded = true
+        }
     }
 
     private func persist() throws {
+        if FileSecurityUtilities.isSymbolicLink(at: storageDirectory)
+            || FileSecurityUtilities.isSymbolicLink(at: vaultFileURL) {
+            throw ArticleStoreError.unsafeStoragePath(vaultFileURL.lastPathComponent)
+        }
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         let encoder = Self.makeEncoder()
         let data = try encoder.encode(snapshot)
+        #if os(iOS)
+        try data.write(to: vaultFileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
         try data.write(to: vaultFileURL, options: [.atomic])
+        #endif
+    }
+
+    private func persistOrRollback(previousSnapshot: VaultSnapshot) throws {
+        do {
+            try persist()
+        } catch {
+            snapshot = previousSnapshot
+            throw error
+        }
     }
 
     private static func makeEncoder() -> JSONEncoder {
@@ -174,9 +212,10 @@ public actor ArticleStore {
         updated.readingProgress = min(max(article.readingProgress, 0.0), 1.0)
         updated.updatedAt = Date()
 
+        let previousSnapshot = snapshot
         if let idx = snapshot.articles.firstIndex(where: { $0.id == updated.id }) {
             snapshot.articles[idx] = updated
-            try persist()
+            try persistOrRollback(previousSnapshot: previousSnapshot)
             return updated
         }
 
@@ -185,7 +224,7 @@ public actor ArticleStore {
         }
 
         snapshot.articles.append(updated)
-        try persist()
+        try persistOrRollback(previousSnapshot: previousSnapshot)
         return updated
     }
 
@@ -194,8 +233,9 @@ public actor ArticleStore {
         guard let idx = snapshot.articles.firstIndex(where: { $0.id == id }) else {
             throw ArticleStoreError.articleNotFound(id)
         }
+        let previousSnapshot = snapshot
         snapshot.articles.remove(at: idx)
-        try persist()
+        try persistOrRollback(previousSnapshot: previousSnapshot)
     }
 
     @discardableResult
@@ -270,11 +310,17 @@ public actor ArticleStore {
         guard let idx = snapshot.articles.firstIndex(where: { $0.id == id }) else {
             throw ArticleStoreError.articleNotFound(id)
         }
-        try mutate(&snapshot.articles[idx])
-        snapshot.articles[idx].updatedAt = Date()
-        let updated = snapshot.articles[idx]
-        try persist()
-        return updated
+        let previousSnapshot = snapshot
+        do {
+            try mutate(&snapshot.articles[idx])
+            snapshot.articles[idx].updatedAt = Date()
+            let updated = snapshot.articles[idx]
+            try persist()
+            return updated
+        } catch {
+            snapshot = previousSnapshot
+            throw error
+        }
     }
 
     private func findDuplicate(of candidate: Article) -> Article? {
@@ -306,9 +352,10 @@ public actor ArticleStore {
     @discardableResult
     public func saveSubscription(_ subscription: FeedSubscription) throws -> FeedSubscription {
         try loadIfNeeded()
+        let previousSnapshot = snapshot
         if let idx = snapshot.subscriptions.firstIndex(where: { $0.id == subscription.id }) {
             snapshot.subscriptions[idx] = subscription
-            try persist()
+            try persistOrRollback(previousSnapshot: previousSnapshot)
             return subscription
         }
         let candidateKey = FeedEntry.canonicalURLKey(subscription.feedURL)
@@ -316,7 +363,7 @@ public actor ArticleStore {
             return existing
         }
         snapshot.subscriptions.append(subscription)
-        try persist()
+        try persistOrRollback(previousSnapshot: previousSnapshot)
         return subscription
     }
 
@@ -325,8 +372,9 @@ public actor ArticleStore {
         guard let idx = snapshot.subscriptions.firstIndex(where: { $0.id == id }) else {
             throw ArticleStoreError.feedNotFound(id)
         }
+        let previousSnapshot = snapshot
         snapshot.subscriptions.remove(at: idx)
-        try persist()
+        try persistOrRollback(previousSnapshot: previousSnapshot)
     }
 
     @discardableResult
@@ -336,9 +384,24 @@ public actor ArticleStore {
         defaultTags: [String] = []
     ) throws -> FeedIngestionSummary {
         try loadIfNeeded()
+        let previousSnapshot = snapshot
         let extractor = ArticleExtractor()
         var inserted: [Article] = []
         var skipped = 0
+
+        // Pre-index existing GUIDs and canonical URLs for O(N + M) deduplication
+        var existingGUIDs = Set<String>()
+        var existingURLKeys = Set<String>()
+        existingGUIDs.reserveCapacity(snapshot.articles.count)
+        existingURLKeys.reserveCapacity(snapshot.articles.count)
+        for existing in snapshot.articles {
+            if let g = existing.externalGUID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !g.isEmpty {
+                existingGUIDs.insert(g)
+            }
+            if let u = existing.effectiveURL {
+                existingURLKeys.insert(FeedEntry.canonicalURLKey(u))
+            }
+        }
 
         for entry in feed.entries {
             let htmlPayload = entry.contentHTML ?? entry.summary ?? ""
@@ -363,11 +426,18 @@ public actor ArticleStore {
                 tags: combinedTags
             )
 
-            if findDuplicate(of: candidate) != nil {
+            let guidKey = candidate.externalGUID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let urlKey = candidate.effectiveURL.map { FeedEntry.canonicalURLKey($0) }
+            let isDuplicate = (guidKey.map { !$0.isEmpty && existingGUIDs.contains($0) } ?? false)
+                || (urlKey.map { existingURLKeys.contains($0) } ?? false)
+
+            if isDuplicate {
                 skipped += 1
                 continue
             }
 
+            if let guidKey, !guidKey.isEmpty { existingGUIDs.insert(guidKey) }
+            if let urlKey { existingURLKeys.insert(urlKey) }
             snapshot.articles.append(candidate)
             inserted.append(candidate)
         }
@@ -382,7 +452,7 @@ public actor ArticleStore {
         }
 
         if !inserted.isEmpty || subscriptionID != nil {
-            try persist()
+            try persistOrRollback(previousSnapshot: previousSnapshot)
         }
 
         return FeedIngestionSummary(
@@ -403,11 +473,8 @@ public actor ArticleStore {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        let terms = trimmed
-            .lowercased()
-            .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
-            .filter { !$0.isEmpty }
+        let fullPhrase = Self.normalizeSearchText(trimmed)
+        let terms = Self.tokenizeSearchQuery(trimmed)
         guard !terms.isEmpty else { return [] }
 
         var results: [ArticleSearchResult] = []
@@ -416,28 +483,32 @@ public actor ArticleStore {
             if let status, article.status != status { continue }
             if favoritesOnly && !article.isFavorite { continue }
 
-            let titleLower = article.title.lowercased()
-            let authorLower = (article.author ?? "").lowercased()
-            let bodyLower = article.markdownBody.lowercased()
-            let tagsLower = article.tags.map { $0.lowercased() }
-            let codeTexts = article.codeBlocks.map { "\($0.language ?? "") \($0.code)".lowercased() }
-            let highlightQuotes = article.highlights.map { $0.quote.lowercased() }
-            let highlightNotes = article.highlights.compactMap { $0.note?.lowercased() }
-
-            // Every search term must match at least one searchable field (AND semantics)
-            let searchableBlob = [
-                titleLower,
-                authorLower,
-                bodyLower,
-                tagsLower.joined(separator: " "),
-                codeTexts.joined(separator: "\n"),
-                highlightQuotes.joined(separator: "\n"),
-                highlightNotes.joined(separator: "\n")
-            ].joined(separator: "\n")
-
-            guard terms.allSatisfy({ searchableBlob.contains($0) }) else {
-                continue
+            let titleNorm = Self.normalizeSearchText(article.title)
+            let authorNorm = Self.normalizeSearchText(article.author ?? "")
+            let bodyNorm = Self.normalizeSearchText(article.markdownBody)
+            let tagsNorm = article.tags.map(Self.normalizeSearchText)
+            let codePairs: [(original: String, normalized: String)] = article.codeBlocks.map {
+                ($0.code, Self.normalizeSearchText("\($0.language ?? "") \($0.code)"))
             }
+            let quotePairs: [(original: String, normalized: String)] = article.highlights.map {
+                ($0.quote, Self.normalizeSearchText($0.quote))
+            }
+            let notePairs: [(original: String, normalized: String)] = article.highlights.compactMap { h in
+                guard let note = h.note, !note.isEmpty else { return nil }
+                return (note, Self.normalizeSearchText(note))
+            }
+
+            // Every search term must match at least one searchable field (AND semantics) without huge blob allocs
+            let allMatched = terms.allSatisfy { term in
+                titleNorm.contains(term)
+                    || (!authorNorm.isEmpty && authorNorm.contains(term))
+                    || bodyNorm.contains(term)
+                    || tagsNorm.contains(where: { $0.contains(term) })
+                    || codePairs.contains(where: { $0.normalized.contains(term) })
+                    || quotePairs.contains(where: { $0.normalized.contains(term) })
+                    || notePairs.contains(where: { $0.normalized.contains(term) })
+            }
+            guard allMatched else { continue }
 
             var score = 0
             var matchedFields: [SearchMatchField] = []
@@ -451,37 +522,34 @@ public actor ArticleStore {
             }
 
             for term in terms {
-                if titleLower.contains(term) {
+                if titleNorm.contains(term) {
                     record(.title, points: 40)
                 }
-                if !authorLower.isEmpty && authorLower.contains(term) {
+                if !authorNorm.isEmpty && authorNorm.contains(term) {
                     record(.author, points: 20)
                 }
-                if tagsLower.contains(where: { $0.contains(term) }) {
+                if tagsNorm.contains(where: { $0.contains(term) }) {
                     record(.tag, points: 30)
                 }
-                if let matchedQuote = article.highlights.first(where: { $0.quote.lowercased().contains(term) }) {
+                if let matchedQuote = quotePairs.first(where: { $0.normalized.contains(term) }) {
                     record(.highlight, points: 28)
                     if snippet == nil {
-                        snippet = Self.makeSnippet(in: matchedQuote.quote, term: term)
+                        snippet = Self.makeSnippet(in: matchedQuote.original, term: term)
                     }
                 }
-                if let matchedNote = article.highlights.first(where: { ($0.note ?? "").lowercased().contains(term) }),
-                   let note = matchedNote.note {
+                if let matchedNote = notePairs.first(where: { $0.normalized.contains(term) }) {
                     record(.note, points: 26)
                     if snippet == nil {
-                        snippet = Self.makeSnippet(in: note, term: term)
+                        snippet = Self.makeSnippet(in: matchedNote.original, term: term)
                     }
                 }
-                if let matchedCode = article.codeBlocks.first(where: {
-                    $0.code.lowercased().contains(term) || ($0.language ?? "").lowercased().contains(term)
-                }) {
+                if let matchedCode = codePairs.first(where: { $0.normalized.contains(term) }) {
                     record(.codeBlock, points: 24)
                     if snippet == nil {
-                        snippet = Self.makeSnippet(in: matchedCode.code, term: term)
+                        snippet = Self.makeSnippet(in: matchedCode.original, term: term)
                     }
                 }
-                if bodyLower.contains(term) {
+                if bodyNorm.contains(term) {
                     record(.body, points: 15)
                     if snippet == nil {
                         snippet = Self.makeSnippet(in: article.markdownBody, term: term)
@@ -490,9 +558,10 @@ public actor ArticleStore {
             }
 
             // Phrase bonus
-            let fullPhrase = trimmed.lowercased()
-            if titleLower.contains(fullPhrase) { score += 25 }
-            if bodyLower.contains(fullPhrase) { score += 10 }
+            if !fullPhrase.isEmpty {
+                if titleNorm.contains(fullPhrase) { score += 25 }
+                if bodyNorm.contains(fullPhrase) { score += 10 }
+            }
 
             results.append(ArticleSearchResult(
                 article: article,
@@ -507,6 +576,51 @@ public actor ArticleStore {
                 return lhs.score > rhs.score
             }
             return lhs.article.savedAt > rhs.article.savedAt
+        }
+    }
+
+    private static func normalizeSearchText(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    }
+
+    /// Splits query on whitespace and on CJK <-> non-CJK script boundaries so mixed queries like "Swift并发"
+    /// match articles containing "Swift 并发" as well as "Swift并发".
+    private static func tokenizeSearchQuery(_ raw: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var currentIsCJK: Bool?
+
+        func flush() {
+            let norm = normalizeSearchText(current).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !norm.isEmpty && !tokens.contains(norm) {
+                tokens.append(norm)
+            }
+            current = ""
+            currentIsCJK = nil
+        }
+
+        for scalar in raw.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                flush()
+                continue
+            }
+            let isCJK = isCJKScalar(scalar)
+            if let prev = currentIsCJK, prev != isCJK {
+                flush()
+            }
+            current.unicodeScalars.append(scalar)
+            currentIsCJK = isCJK
+        }
+        flush()
+        return tokens
+    }
+
+    private static func isCJKScalar(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.value {
+        case 0x4E00...0x9FFF, 0x3400...0x4DBF, 0x3040...0x30FF, 0xAC00...0xD7AF, 0xF900...0xFAFF:
+            return true
+        default:
+            return false
         }
     }
 

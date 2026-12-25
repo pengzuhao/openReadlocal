@@ -18,7 +18,13 @@ public enum FeedParserError: Error, LocalizedError, Sendable, Equatable {
 }
 
 public struct FeedParser: Sendable {
-    public init() {}
+    public static let defaultMaxXMLBytes = 15 * 1024 * 1024 // 15 MB
+
+    private let maxXMLBytes: Int
+
+    public init(maxXMLBytes: Int = FeedParser.defaultMaxXMLBytes) {
+        self.maxXMLBytes = max(1024, maxXMLBytes)
+    }
 
     public func parse(xmlString: String, feedURL: URL? = nil) throws -> ParsedFeed {
         guard let data = xmlString.data(using: .utf8), !data.isEmpty else {
@@ -31,6 +37,12 @@ public struct FeedParser: Sendable {
         guard !data.isEmpty else {
             throw FeedParserError.emptyData
         }
+        guard data.count <= maxXMLBytes else {
+            throw FeedParserError.invalidXML("Feed XML exceeds maximum allowed size (\(maxXMLBytes) bytes).")
+        }
+        if XMLSecurityUtilities.containsPrologEntityDeclaration(in: data) {
+            throw FeedParserError.invalidXML("XML DTD entity declarations are not permitted.")
+        }
 
         let delegate = FeedXMLParserDelegate(feedURL: feedURL)
         let parser = XMLParser(data: data)
@@ -41,6 +53,9 @@ public struct FeedParser: Sendable {
         parser.delegate = delegate
 
         let succeeded = parser.parse()
+        if let securityError = delegate.securityRejectionReason {
+            throw FeedParserError.invalidXML(securityError)
+        }
         if !succeeded {
             let reason = parser.parserError?.localizedDescription ?? "Unknown XML error"
             throw FeedParserError.invalidXML(reason)
@@ -54,8 +69,12 @@ public struct FeedParser: Sendable {
 }
 
 private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
+    private static let maxEntries = 2_000
+    private static let maxElementTextCharacters = 2 * 1024 * 1024
+
     private let feedURL: URL?
     private var format: FeedFormat?
+    private(set) var securityRejectionReason: String?
 
     // Feed metadata
     private var feedTitle: String = ""
@@ -73,6 +92,7 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
     private var entryTitle: String = ""
     private var entryLink: URL?
     private var entryAlternateLink: URL?
+    private var entryAlternateIsHTML = false
     private var entryAuthor: String?
     private var entryPublishedAt: Date?
     private var entryUpdatedAt: Date?
@@ -84,6 +104,22 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
 
     init(feedURL: URL?) {
         self.feedURL = feedURL
+    }
+
+    // Block DTD internal/external entity declarations (prevents XXE and Billion Laughs expansion DoS)
+    func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
+        securityRejectionReason = "XML internal entity declarations (<!ENTITY \(name)>) are not permitted."
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String, publicID: String?, systemID: String?) {
+        securityRejectionReason = "XML external entity declarations (<!ENTITY \(name)>) are not permitted."
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, foundUnparsedEntityDeclarationWithName name: String, publicID: String?, systemID: String?, notationName: String?) {
+        securityRejectionReason = "XML unparsed entity declarations (<!ENTITY \(name)>) are not permitted."
+        parser.abortParsing()
     }
 
     func parser(
@@ -121,11 +157,14 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        currentText.append(string)
+        if currentText.count + string.count <= Self.maxElementTextCharacters {
+            currentText.append(string)
+        }
     }
 
     func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
-        if let str = String(data: CDATABlock, encoding: .utf8) {
+        if let str = String(data: CDATABlock, encoding: .utf8) ?? String(data: CDATABlock, encoding: .isoLatin1),
+           currentText.count + str.count <= Self.maxElementTextCharacters {
             currentText.append(str)
         }
     }
@@ -241,16 +280,24 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
     // MARK: - Atom 1.0
 
     private func handleAtomLink(attributes: [String: String]) {
+        guard !elementPath.dropLast().contains(where: { Self.stripNamespacePrefix($0) == "source" }) else {
+            return
+        }
         guard let href = attributes["href"]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !href.isEmpty,
               let url = resolveURL(href) else {
             return
         }
         let rel = attributes["rel"]?.lowercased() ?? "alternate"
+        let mediaType = attributes["type"]?.lowercased()
 
         if inEntry {
             if rel == "alternate" {
-                entryAlternateLink = url
+                let isHTML = mediaType == nil || mediaType == "text/html" || mediaType == "application/xhtml+xml"
+                if entryAlternateLink == nil || (!entryAlternateIsHTML && isHTML) {
+                    entryAlternateLink = url
+                    entryAlternateIsHTML = isHTML
+                }
             } else if entryLink == nil && rel != "self" && rel != "enclosure" {
                 entryLink = url
             }
@@ -263,10 +310,16 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
 
     private func handleAtomEndElement(lowerName: String, localName: String, text: String) {
         if inEntry {
-            let insideAuthor = elementPath.contains("author")
-            switch localName {
-            case "entry":
+            if localName == "entry" {
                 finishEntry()
+                return
+            }
+            // RFC 4287 §4.2.11: ignore metadata inside nested <source> element
+            let insideSource = elementPath.dropLast().contains { Self.stripNamespacePrefix($0) == "source" }
+            guard !insideSource else { return }
+
+            let insideAuthor = elementPath.contains { Self.stripNamespacePrefix($0) == "author" }
+            switch localName {
             case "id":
                 if !text.isEmpty { entryGUID = text }
             case "title":
@@ -285,7 +338,7 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
                 break
             }
         } else {
-            let insideAuthor = elementPath.contains("author")
+            let insideAuthor = elementPath.contains { Self.stripNamespacePrefix($0) == "author" }
             guard !insideAuthor else { return }
 
             switch localName {
@@ -315,6 +368,7 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
         entryTitle = ""
         entryLink = nil
         entryAlternateLink = nil
+        entryAlternateIsHTML = false
         entryAuthor = nil
         entryPublishedAt = nil
         entryUpdatedAt = nil
@@ -325,6 +379,7 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
 
     private func finishEntry() {
         inEntry = false
+        guard entries.count < Self.maxEntries else { return }
         let resolvedLink = entryAlternateLink ?? entryLink
         let resolvedTitle = entryTitle.isEmpty ? (resolvedLink?.lastPathComponent ?? "Untitled Entry") : entryTitle
         let entry = FeedEntry(
@@ -366,8 +421,7 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
 
     private func resolveURL(_ raw: String) -> URL? {
         guard let url = URL(string: raw, relativeTo: feedSiteURL ?? feedURL)?.absoluteURL ?? URL(string: raw),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
+              URLSecurityValidator.isSafeHTTPURL(url) else {
             return nil
         }
         return url

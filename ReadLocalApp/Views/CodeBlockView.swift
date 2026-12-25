@@ -9,9 +9,16 @@ struct CodeBlockView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var copied = false
+    @State private var cachedHighlighted: AttributedString?
+    @State private var cachedLineCount: Int = 1
+    @State private var cachedKey: String = ""
 
     private var useDarkCodeSurface: Bool {
         isDarkReaderTheme || colorScheme == .dark
+    }
+
+    private var highlightCacheKey: String {
+        "\(useDarkCodeSurface ? "d" : "l")|\(language ?? "")|\(code.hashValue)|\(code.count)"
     }
 
     private var surfaceColor: Color {
@@ -27,8 +34,9 @@ struct CodeBlockView: View {
     }
 
     var body: some View {
-        let lines = code.components(separatedBy: "\n")
-        let highlighted = SyntaxHighlighter.highlight(code, language: language, isDarkSurface: useDarkCodeSurface)
+        let highlighted = (cachedKey == highlightCacheKey ? cachedHighlighted : nil)
+            ?? SyntaxHighlighter.highlight(code, language: language, isDarkSurface: useDarkCodeSurface)
+        let lineCount = cachedKey == highlightCacheKey ? cachedLineCount : max(1, code.components(separatedBy: "\n").count)
 
         VStack(alignment: .leading, spacing: 0) {
             // Header bar with language badge + Copy button
@@ -62,7 +70,7 @@ struct CodeBlockView: View {
                 HStack(alignment: .top, spacing: 12) {
                     if showLineNumbers {
                         VStack(alignment: .trailing, spacing: 0) {
-                            ForEach(1...max(1, lines.count), id: \.self) { number in
+                            ForEach(1...lineCount, id: \.self) { number in
                                 Text("\(number)")
                                     .font(.system(size: 13, design: .monospaced))
                                     .foregroundStyle(Color.secondary.opacity(0.6))
@@ -86,5 +94,21 @@ struct CodeBlockView: View {
             RoundedRectangle(cornerRadius: 10)
                 .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
         )
+        .task(id: highlightCacheKey) {
+            let key = highlightCacheKey
+            let dark = useDarkCodeSurface
+            let lang = language
+            let src = code
+            let (attr, count) = await Task.detached(priority: .userInitiated) {
+                (
+                    SyntaxHighlighter.highlight(src, language: lang, isDarkSurface: dark),
+                    max(1, src.components(separatedBy: "\n").count)
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+            cachedHighlighted = attr
+            cachedLineCount = count
+            cachedKey = key
+        }
     }
 }

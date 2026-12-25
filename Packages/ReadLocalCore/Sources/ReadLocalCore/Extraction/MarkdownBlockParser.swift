@@ -25,23 +25,20 @@ public enum MarkdownBlockParser {
                 continue
             }
 
-            // Fenced code block (``` or ````)
-            if trimmed.hasPrefix("```") {
-                let fencePrefix = trimmed.hasPrefix("````") ? "````" : "```"
-                let langRaw = String(trimmed.dropFirst(fencePrefix.count)).trimmingCharacters(in: .whitespaces)
-                let language = langRaw.isEmpty ? nil : langRaw
+            // Fenced code block (3+ backticks or 3+ tildes)
+            if let fence = parseCodeFenceOpen(trimmed) {
                 i += 1
                 var codeLines: [String] = []
                 while i < lines.count {
                     let candidate = lines[i].trimmingCharacters(in: .whitespaces)
-                    if candidate.hasPrefix(fencePrefix) {
+                    if isCodeFenceClose(candidate, marker: fence.marker, minCount: fence.count) {
                         i += 1
                         break
                     }
                     codeLines.append(lines[i])
                     i += 1
                 }
-                emit(.codeBlock(id: nextID, language: language, code: codeLines.joined(separator: "\n")))
+                emit(.codeBlock(id: nextID, language: fence.language, code: codeLines.joined(separator: "\n")))
                 continue
             }
 
@@ -130,10 +127,10 @@ public enum MarkdownBlockParser {
             while i < lines.count {
                 let nextTrimmed = lines[i].trimmingCharacters(in: .whitespaces)
                 if nextTrimmed.isEmpty
-                    || nextTrimmed.hasPrefix("```")
-                    || nextTrimmed.hasPrefix("#")
+                    || parseCodeFenceOpen(nextTrimmed) != nil
+                    || parseHeading(nextTrimmed) != nil
                     || nextTrimmed.hasPrefix(">")
-                    || nextTrimmed.hasPrefix("|")
+                    || (nextTrimmed.hasPrefix("|") && i + 1 < lines.count && isTableSeparatorRow(lines[i + 1]))
                     || nextTrimmed == "---"
                     || nextTrimmed == "***"
                     || nextTrimmed == "___"
@@ -188,7 +185,15 @@ public enum MarkdownBlockParser {
         var textStart = text.startIndex
         var cursor = text.startIndex
 
+        // Fast check: if there is no `](`, no valid Markdown image token can exist (prevents O(n²) scans)
+        guard let lastBoundary = text.range(of: "](", options: .backwards)?.lowerBound else {
+            return [.text(text)]
+        }
+
         while cursor < text.endIndex {
+            if cursor >= lastBoundary {
+                break
+            }
             if text[cursor] == "!" {
                 let next = text.index(after: cursor)
                 if next < text.endIndex && text[next] == "[",
@@ -220,11 +225,17 @@ public enum MarkdownBlockParser {
         let openBracket = text.index(after: start)
         guard openBracket < text.endIndex, text[openBracket] == "[" else { return nil }
 
-        // Scan alt text up to matching unescaped ']'
+        // Scan alt text up to matching unescaped ']' (bounded to prevent pathological O(n²) scans)
         var idx = text.index(after: openBracket)
         var bracketDepth = 1
         var alt = ""
+        var scannedAltChars = 0
+        let maxAltScanChars = 2048
         while idx < text.endIndex && bracketDepth > 0 {
+            scannedAltChars += 1
+            if scannedAltChars > maxAltScanChars || bracketDepth > 16 {
+                return nil
+            }
             let ch = text[idx]
             if ch == "\\" {
                 let escapedIdx = text.index(after: idx)
@@ -361,12 +372,61 @@ public enum MarkdownBlockParser {
         }
     }
 
+    private static func parseCodeFenceOpen(_ line: String) -> (marker: Character, count: Int, language: String?)? {
+        guard let first = line.first, first == "`" || first == "~" else { return nil }
+        var count = 0
+        for ch in line {
+            if ch == first { count += 1 } else { break }
+        }
+        guard count >= 3 else { return nil }
+        let rest = String(line.dropFirst(count)).trimmingCharacters(in: .whitespaces)
+        if first == "`" && rest.contains("`") { return nil }
+        let language = rest.isEmpty ? nil : rest
+        return (first, count, language)
+    }
+
+    private static func isCodeFenceClose(_ line: String, marker: Character, minCount: Int) -> Bool {
+        var count = 0
+        for ch in line {
+            if ch == marker {
+                count += 1
+            } else {
+                return false
+            }
+        }
+        return count >= minCount
+    }
+
     private static func parseTableRow(_ line: String) -> [String] {
         var trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.hasPrefix("|") { trimmed.removeFirst() }
-        if trimmed.hasSuffix("|") { trimmed.removeLast() }
-        return trimmed
-            .components(separatedBy: "|")
-            .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\\|", with: "|") }
+        if trimmed.hasSuffix("|") && !trimmed.hasSuffix("\\|") { trimmed.removeLast() }
+
+        var cells: [String] = []
+        var current = ""
+        var escaped = false
+        for ch in trimmed {
+            if escaped {
+                if ch == "|" {
+                    current.append("|")
+                } else {
+                    current.append("\\")
+                    current.append(ch)
+                }
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "|" {
+                cells.append(current.trimmingCharacters(in: .whitespaces))
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        if escaped {
+            current.append("\\")
+        }
+        cells.append(current.trimmingCharacters(in: .whitespaces))
+        return cells
     }
 }

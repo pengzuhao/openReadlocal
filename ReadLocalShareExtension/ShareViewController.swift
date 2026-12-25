@@ -70,6 +70,8 @@ final class ShareViewController: UIViewController {
         viewState.titleText = payload.title ?? payload.url.host() ?? payload.url.absoluteString
 
         do {
+            let existingKeys = Set((try? await shareQueue.pendingItems())?.map { FeedEntry.canonicalURLKey($0.url) } ?? [])
+            let targetKey = FeedEntry.canonicalURLKey(payload.url)
             let item = try await shareQueue.enqueue(
                 url: payload.url,
                 title: viewState.titleText,
@@ -77,8 +79,11 @@ final class ShareViewController: UIViewController {
                 tags: []
             )
             viewState.savedItemID = item.id
+            viewState.didCreateNewItem = !existingKeys.contains(targetKey)
             viewState.phase = .saved
-            viewState.statusNote = "Saved to ReadLocal offline queue"
+            viewState.statusNote = viewState.didCreateNewItem
+                ? "Saved to ReadLocal offline queue"
+                : "Already in ReadLocal offline queue"
         } catch {
             viewState.phase = .failed("Failed to write to ReadLocal App Group: \(error.localizedDescription)")
         }
@@ -97,10 +102,8 @@ final class ShareViewController: UIViewController {
         let trimmedNote = viewState.noteText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         do {
-            if let existingID = viewState.savedItemID {
-                try await shareQueue.remove(id: existingID)
-            }
-            let updated = try await shareQueue.enqueue(
+            let updated = try await shareQueue.upsert(
+                id: viewState.savedItemID,
                 url: url,
                 title: trimmedTitle.isEmpty ? nil : trimmedTitle,
                 note: trimmedNote.isEmpty ? nil : trimmedNote,
@@ -122,7 +125,7 @@ final class ShareViewController: UIViewController {
     }
 
     private func cancelShare() async {
-        if let savedID = viewState.savedItemID {
+        if viewState.didCreateNewItem, let savedID = viewState.savedItemID {
             try? await shareQueue.remove(id: savedID)
             viewState.savedItemID = nil
         }
@@ -284,6 +287,7 @@ private final class ShareExtensionState {
     var customTagInput: String = ""
     var selectedTags: Set<String> = []
     var savedItemID: UUID?
+    var didCreateNewItem: Bool = false
     var statusNote: String = ""
     var hasUnsavedEdits: Bool = false
 
